@@ -1,0 +1,40 @@
+# --- Secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Data, models and media (shared through the team Drive, not git) ---
+data/*
+!data/README.md
+models/
+*.pt
+*.pth
+*.onnx
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# --- Node (dashboard) ---
+node_modules/
+dist/
+
+# --- Phone app build output ---
+phone_app/**/build/
+phone_app/**/DerivedData/
+phone_app/**/.gradle/
+*.xcuserstate
+xcuserdata/
+
+# --- OS / editors ---
+.DS_Store
+.vscode/
+.idea/
