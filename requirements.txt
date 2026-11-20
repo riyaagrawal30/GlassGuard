@@ -1,0 +1,11 @@
+# Shared Python dependencies. Add what you use, and pin versions before Nov 30.
+numpy
+opencv-python
+fastapi
+uvicorn[standard]
+python-dotenv
+pandas
+scikit-learn
+xgboost
+matplotlib
+# torch            # add when the detector / red-team training starts
