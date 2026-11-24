@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<!--
+  GlassGuard streamer dashboard. Owner: Streaming and glasses lead (Aryan).
+  Shows raw and blurred video side by side, category toggles, blur strength,
+  live status, and start/stop for the Twitch/Kick stream. The stream key never
+  reaches this page: the server reads it from .env and only says whether it is set.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1115">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icons/icon-180.png">
+  <link rel="stylesheet" href="/static/app.css">
+  <title>GlassGuard</title>
+</head>
+<body>
+  <header class="topbar">
+    <h1>GlassGuard</h1>
+    <div class="pills">
+      <span class="pill" id="pill-input">Camera: –</span>
+      <span class="pill" id="pill-fps">– fps</span>
+      <span class="pill" id="pill-latency">p50 – / p95 – ms</span>
+      <span class="pill" id="pill-failclosed">Fail-closed: 0</span>
+      <span class="pill" id="pill-stream">Stream: idle</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="videos">
+      <figure>
+        <figcaption>Raw <small>(only you see this)</small></figcaption>
+        <img id="raw" alt="Raw camera preview">
+      </figure>
+      <figure>
+        <figcaption>Blurred <small>(what viewers see)</small></figcaption>
+        <img id="blurred" alt="Blurred output preview">
+      </figure>
+    </section>
+    <p class="hint" id="no-input">No camera connected yet. Open <a href="/relay">/relay</a> on your phone or on this computer to send video.</p>
+
+    <section class="panels">
+      <div class="panel">
+        <h2>What to hide</h2>
+        <label class="toggle"><input type="checkbox" data-cat="faces"> Bystander faces</label>
+        <label class="toggle"><input type="checkbox" data-cat="text_plates"> Plates, text and screens</label>
+        <label class="toggle"><input type="checkbox" data-cat="location"> Location details</label>
+        <label class="toggle"><input type="checkbox" data-cat="demo_box"> Fixed demo box</label>
+        <label class="slider">Blur strength <span id="strength-val">6</span>
+          <input type="range" id="strength" min="1" max="10" step="1">
+        </label>
+        <p class="note">Detectors are still placeholders until each owner plugs theirs in; the fixed demo box shows the path works.</p>
+      </div>
+
+      <div class="panel">
+        <h2>Stream</h2>
+        <dl class="kv">
+          <dt>Platform</dt><dd id="s-platform">–</dd>
+          <dt>Server</dt><dd id="s-url">–</dd>
+          <dt>Stream key</dt><dd id="s-key">–</dd>
+          <dt>Health</dt><dd id="s-health">–</dd>
+        </dl>
+        <label class="toggle"><input type="checkbox" id="test-mode" checked> Test mode (Twitch bandwidth test, nobody can watch)</label>
+        <div class="buttons">
+          <button id="start" class="primary">Start stream</button>
+          <button id="stop">Stop</button>
+        </div>
+        <p class="note">The key is set in <code>.env</code> on the computer running the server. It is never shown here.</p>
+        <pre id="s-log" class="log"></pre>
+      </div>
+
+      <div class="panel">
+        <h2>Pipeline</h2>
+        <dl class="kv">
+          <dt>Frames</dt><dd id="p-frames">0</dd>
+          <dt>Last frame</dt><dd id="p-last">–</dd>
+          <dt>Boxes blurred</dt><dd id="p-boxes">0</dd>
+          <dt>Dropped (too fast)</dt><dd id="p-dropped">0</dd>
+          <dt>Fail-closed by reason</dt><dd id="p-reasons">–</dd>
+        </dl>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/dashboard.js"></script>
+  <script src="/static/register-sw.js"></script>
+</body>
+</html>

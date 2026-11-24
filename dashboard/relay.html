@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<!--
+  Camera relay. Owner: Streaming and glasses lead (Aryan).
+  Open this on a phone (or a laptop) to send its camera to the GlassGuard server.
+  This is the phone-camera fallback from the product doc, and the first version of
+  the phone app. It can be added to the home screen and opens like an app.
+  Later, the native glasses app sends frames to the same /ws/ingest address.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1115">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icons/icon-180.png">
+  <link rel="stylesheet" href="/static/app.css">
+  <title>GlassGuard Camera</title>
+</head>
+<body class="relay">
+  <header class="topbar">
+    <h1>GlassGuard Camera</h1>
+    <div class="pills">
+      <span class="pill" id="pill-conn">Not sending</span>
+      <span class="pill" id="pill-fps">0 fps</span>
+    </div>
+  </header>
+  <main>
+    <figure>
+      <figcaption>Your camera <small>(stays between this device and your server)</small></figcaption>
+      <video id="video" autoplay playsinline muted></video>
+    </figure>
+
+    <p class="big-status" id="status">Press Start to send your camera to GlassGuard.</p>
+
+    <div class="panel">
+      <label>Camera
+        <select id="facing">
+          <option value="environment">Back camera</option>
+          <option value="user">Front camera</option>
+        </select>
+      </label>
+      <label>Quality
+        <select id="quality">
+          <option value="480,15">480p, 15 fps (weak Wi-Fi)</option>
+          <option value="720,15" selected>720p, 15 fps</option>
+          <option value="720,30">720p, 30 fps</option>
+        </select>
+      </label>
+      <div class="buttons">
+        <button id="start" class="primary">Start</button>
+        <button id="stop" disabled>Stop</button>
+      </div>
+      <p class="note">Watch the blurred result on the <a href="/" target="_blank">dashboard</a>.</p>
+    </div>
+  </main>
+  <canvas id="canvas" hidden></canvas>
+  <script src="/static/relay.js"></script>
+  <script src="/static/register-sw.js"></script>
+</body>
+</html>
