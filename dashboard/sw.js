@@ -4,8 +4,9 @@
 // icons) so the app opens even on a flaky connection. It NEVER stores video, status or
 // anything from /video, /api or /ws: those always go straight to the server.
 
-const CACHE = "glassguard-shell-v1";
+const CACHE = "glassguard-shell-v2";
 const SHELL = ["/", "/relay", "/static/app.css", "/static/dashboard.js", "/static/relay.js",
+               "/static/camera.js", "/static/preview.js",
                "/static/register-sw.js", "/manifest.webmanifest", "/static/icons/icon-192.png"];
 
 self.addEventListener("install", (e) => {

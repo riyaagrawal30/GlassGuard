@@ -4,24 +4,32 @@ Owner: Streaming and glasses lead (Aryan).
 
 In plain words, this is the "middle" of the system:
 
-  phone / laptop camera  --JPEG frames over WebSocket-->  this server
+  iPhone app / browser camera  --JPEG frames over WebSocket-->  this server
   this server: decode -> pipeline (detectors, blur, fail-closed gate) -> safe frame
-  safe frame  --> dashboard (blurred preview)  and  --> ffmpeg -> Twitch / Kick
-  raw frame   --> dashboard (raw preview) ONLY. Raw never goes to the publisher.
+  safe frame  --> dashboard and iPhone app previews, and --> ffmpeg -> Twitch / Kick
+  raw frame   --> the dashboard's raw preview ONLY. Raw never goes to the publisher.
 
 Frames live in memory only and are replaced by the next one; nothing is written to disk.
 
 Run from the repo root:
     python -m server.app            # this computer only: http://localhost:8000
-    python -m server.app --lan      # phones on the same Wi-Fi too (HTTPS, self-signed certificate)
+    python -m server.app --lan      # phones on the same Wi-Fi too (HTTPS). The iPhone app finds it by itself.
 
-Pages:   /  dashboard     /relay  camera relay (open on the phone)
-Inputs:  WS /ws/ingest (binary JPEG per message)   or   POST /api/ingest (JPEG body, fallback)
+Pages:    /  dashboard     /relay  browser camera relay
+Inputs:   WS /ws/ingest   (binary JPEG per message, server answers "ok")   or   POST /api/ingest
+Previews: WS /ws/preview  (viewer sends "next", gets the newest frame: no delay builds up)
 """
 
 import argparse
 import asyncio
+import atexit
+import hashlib
+import ipaddress
+import json
+import os
+import shutil
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -42,10 +50,24 @@ DASHBOARD = ROOT / "dashboard"
 # Dev HTTPS certificate lives outside the repo so its private key can never be committed.
 CERT_DIR = Path.home() / ".glassguard" / "certs"
 MAX_FRAME_BYTES = 4 * 1024 * 1024
+# Previews are only for looking at, so they are sent smaller than the real frame.
+# Fewer bytes per frame = less delay on Wi-Fi. The stream itself still uses full size.
+PREVIEW_MAX_SIDE = 960
+PREVIEW_QUALITY = 75
+BONJOUR_TYPE = "_glassguard._tcp"
+
+
+def preview_jpeg(img):
+    h, w = img.shape[:2]
+    scale = PREVIEW_MAX_SIDE / max(h, w)
+    if scale < 1:
+        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, PREVIEW_QUALITY])
+    return buf.tobytes() if ok else None
 
 
 class LiveSession:
-    """Holds the newest input frame and the newest outputs, and runs the pipeline in a worker thread.
+    """Holds the newest input frame and the newest previews, and runs the pipeline in a worker thread.
 
     If frames arrive faster than the pipeline can handle, older ones are dropped and only
     the newest is processed, so the delay never builds up.
@@ -56,9 +78,9 @@ class LiveSession:
         self.publisher = None
         self._cond = threading.Condition()
         self._pending = None          # (jpeg bytes, arrival time) waiting to be processed
-        self.raw_jpeg = None          # newest raw frame, for the dashboard's raw panel only
-        self.safe_jpeg = None         # newest gated frame
-        self.version = 0              # goes up every time safe_jpeg changes
+        # Newest previews, replaced as ONE tuple so a reader never sees a mix of two frames:
+        # (version, blurred jpeg, raw jpeg or None, arrival time, gate status)
+        self.preview = (0, None, None, 0.0, None)
         self.last_input_at = 0.0
         self.dropped = 0
         self.sources = 0              # open camera connections
@@ -83,26 +105,25 @@ class LiveSession:
                 self._pending = None
             frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)  # None if broken
             result = self.pipeline.process(frame, arrived_at=arrived)
-            self._publish(result, raw_jpeg=jpeg if frame is not None else None)
+            self._publish(result, raw_frame=frame, arrived=arrived)
 
     def _watchdog(self):
-        """While streaming, if the camera goes quiet the publisher already sends hold frames.
-        This also shows a hold frame on the dashboard so the streamer sees what viewers see."""
+        """If the camera goes quiet, show a fully blurred hold frame so the streamer
+        sees exactly what viewers see (the publisher does the same for the stream)."""
         while True:
             time.sleep(0.25)
-            if self.safe_jpeg is not None and time.monotonic() - self.last_input_at > 1.0:
+            if self.preview[1] is not None and time.monotonic() - self.last_input_at > 1.0:
                 if self.last_result is None or self.last_result.status != "missing":
-                    self._publish(self.pipeline.missing_frame(), raw_jpeg=None)
+                    self._publish(self.pipeline.missing_frame(), raw_frame=None, arrived=time.monotonic())
 
-    def _publish(self, result, raw_jpeg):
+    def _publish(self, result, raw_frame, arrived):
         self.last_result = result
-        ok, buf = cv2.imencode(".jpg", result.frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        self.raw_jpeg = raw_jpeg
-        if ok:
-            self.safe_jpeg = buf.tobytes()
-            self.version += 1
         if self.publisher is not None:
             self.publisher.send(result.frame)   # gated frame only
+        safe = preview_jpeg(result.frame)
+        raw = preview_jpeg(raw_frame) if raw_frame is not None else None
+        if safe is not None:
+            self.preview = (self.preview[0] + 1, safe, raw, arrived, result.status)
 
     def status(self):
         s = self.pipeline.stats.snapshot()
@@ -125,6 +146,16 @@ class LiveSession:
 session = LiveSession()
 app = FastAPI(title="GlassGuard backend")
 app.mount("/static", StaticFiles(directory=DASHBOARD), name="static")
+
+
+@app.middleware("http")
+async def always_fresh(request, call_next):
+    """Tell browsers to check for a newer version of every page and script before using a
+    saved copy. Without this, a browser can keep showing an old dashboard after an update.
+    Unchanged files are not downloaded again (the browser just gets "not modified")."""
+    response = await call_next(request)
+    response.headers.setdefault("Cache-Control", "no-cache")
+    return response
 
 
 # ---------- pages ----------
@@ -156,6 +187,8 @@ def service_worker():
 async def ingest_ws(ws: WebSocket):
     await ws.accept()
     session.sources += 1
+    who = ws.client.host if ws.client else "?"
+    print(f"  Camera connected from {who}", flush=True)   # so you can see the phone got through
     try:
         while True:
             msg = await ws.receive()
@@ -169,6 +202,7 @@ async def ingest_ws(ws: WebSocket):
         pass
     finally:
         session.sources -= 1
+        print(f"  Camera disconnected ({who})", flush=True)
 
 
 @app.post("/api/ingest")
@@ -181,33 +215,67 @@ async def ingest_http(request: Request):
     return {"ok": True}
 
 
-# ---------- frames out (dashboard previews) ----------
+# ---------- frames out (previews) ----------
 
-async def _mjpeg(get_jpeg):
-    """Motion-JPEG: a never-ending HTTP response of JPEGs. An <img> tag can show it directly."""
+@app.websocket("/ws/preview")
+async def preview_ws(ws: WebSocket):
+    """Pull-based preview, used by the dashboard and the iPhone app.
+
+    The viewer sends "next" (or "next raw" to also get the raw frame). The server answers
+    with a small JSON header, then the newest blurred JPEG (then the raw JPEG). Only one
+    frame is ever on its way, so a slow connection shows fewer frames per second instead
+    of falling further and further behind (which is what the old MJPEG previews did).
+    """
+    await ws.accept()
+    last = -1
+    try:
+        while True:
+            want = await ws.receive_text()
+            deadline = time.monotonic() + 1.0
+            while session.preview[0] == last and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)   # wait for a frame newer than the one the viewer has
+            version, safe, raw, arrived, status = session.preview
+            if safe is None:
+                await ws.send_text(json.dumps({"empty": True}))
+                continue
+            send_raw = "raw" in want and raw is not None
+            await ws.send_text(json.dumps({"version": version, "status": status, "raw": send_raw,
+                                           "age_ms": round((time.monotonic() - arrived) * 1000)}))
+            await ws.send_bytes(safe)
+            if send_raw:
+                await ws.send_bytes(raw)
+            last = version
+    except WebSocketDisconnect:
+        pass
+
+
+async def _mjpeg(pick):
+    """Motion-JPEG, kept for tools like an OBS Browser/Media source on this computer.
+    Not used by the dashboard any more: on slow links it piles up delay."""
     last = -1
     while True:
-        if session.version != last and get_jpeg() is not None:
-            last = session.version
-            jpg = get_jpeg()
+        version, safe, raw, _, _ = session.preview
+        jpg = pick(safe, raw)
+        if version != last and jpg is not None:
+            last = version
             yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n"
         await asyncio.sleep(1 / 30)
 
 
-def _mjpeg_response(get_jpeg):
-    return StreamingResponse(_mjpeg(get_jpeg), media_type="multipart/x-mixed-replace; boundary=frame",
+def _mjpeg_response(pick):
+    return StreamingResponse(_mjpeg(pick), media_type="multipart/x-mixed-replace; boundary=frame",
                              headers={"Cache-Control": "no-store"})
 
 
 @app.get("/video/blurred.mjpg")
 def video_blurred():
-    return _mjpeg_response(lambda: session.safe_jpeg)
+    return _mjpeg_response(lambda safe, raw: safe)
 
 
 @app.get("/video/raw.mjpg")
 def video_raw():
     # Raw is for the streamer's own preview only. It is never sent to the publisher.
-    return _mjpeg_response(lambda: session.raw_jpeg or session.safe_jpeg)
+    return _mjpeg_response(lambda safe, raw: raw or safe)
 
 
 # ---------- controls ----------
@@ -255,29 +323,77 @@ def stream_stop():
 
 # ---------- running it ----------
 
-def lan_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("10.255.255.255", 1))  # no packet is sent; this just picks the Wi-Fi interface
-        return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        s.close()
+def lan_addresses():
+    """This computer's addresses that a phone on the same network can connect to.
+
+    IPv4 first (most Wi-Fi), then IPv6. Some phone hotspots (for example T-Mobile's) only
+    hand out IPv6 addresses; there the Mac's IPv4 address is a 192.0.0.x translation
+    address that only works on the Mac itself, so it is left out.
+    """
+    found = []
+    for family, probe in ((socket.AF_INET, "10.255.255.255"), (socket.AF_INET6, "2001:4860:4860::8888")):
+        s = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            s.connect((probe, 1))   # sends nothing: it just asks which address we would use
+            ip = s.getsockname()[0]
+        except OSError:
+            continue
+        finally:
+            s.close()
+        addr = ipaddress.ip_address(ip)
+        if addr.is_loopback or addr.is_link_local or ip.startswith("192.0.0."):
+            continue
+        found.append(ip)
+    return found or ["127.0.0.1"]
 
 
-def ensure_dev_cert(ip):
-    """Make a self-signed HTTPS certificate for this computer's LAN address (once).
+def url_host(ip):
+    """IPv6 addresses go in [brackets] inside a web address."""
+    return f"[{ip}]" if ":" in ip else ip
+
+
+def ensure_dev_cert(ips):
+    """Make a self-signed HTTPS certificate for this computer's addresses (once per network).
     Phones only allow camera access on HTTPS pages, so --lan needs this."""
     CERT_DIR.mkdir(parents=True, exist_ok=True)
-    cert, key = CERT_DIR / f"{ip}.pem", CERT_DIR / f"{ip}-key.pem"
+    stem = ips[0].replace(":", "-")
+    cert, key = CERT_DIR / f"{stem}.pem", CERT_DIR / f"{stem}-key.pem"
     if not cert.exists() or not key.exists():
+        san = ",".join(f"IP:{ip}" for ip in ips) + ",DNS:localhost,IP:127.0.0.1"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
                         "-keyout", str(key), "-out", str(cert), "-subj", "/CN=GlassGuard dev",
-                        "-addext", f"subjectAltName=IP:{ip},DNS:localhost,IP:127.0.0.1"],
+                        "-addext", f"subjectAltName={san}"],
                        check=True, capture_output=True)
         key.chmod(0o600)
     return str(cert), str(key)
+
+
+def cert_fingerprint(cert_path):
+    """SHA-256 of the certificate. The iPhone app only trusts a server whose certificate matches it."""
+    der = ssl.PEM_cert_to_DER_cert(Path(cert_path).read_text())
+    return hashlib.sha256(der).hexdigest()
+
+
+def advertise(port, ips, fingerprint):
+    """Announce this server on the Wi-Fi with Bonjour (the same thing AirPrint uses), so the
+    iPhone app finds it without anyone typing an address. It lists every address; the app
+    tries each and uses the first that answers. Uses macOS's built-in dns-sd tool.
+    On other systems this is skipped and the app's "Enter address" option still works."""
+    if not shutil.which("dns-sd"):
+        return None
+    # If an earlier server was killed hard, its announcement can still be running and telling
+    # phones an old address. Clear out any leftover GlassGuard announcements first.
+    subprocess.run(["pkill", "-f", f"dns-sd -R .* {BONJOUR_TYPE} "], capture_output=True)
+    name = f"GlassGuard ({socket.gethostname().split('.')[0]})"
+    dns_sd = ["dns-sd", "-R", name, BONJOUR_TYPE, "local", str(port),
+              f"ip={ips[0]}", f"ips={','.join(ips)}", f"port={port}", f"sha256={fingerprint}"]
+    # A tiny shell "babysitter" runs dns-sd and stops it within a second of this server
+    # going away, even if the server is killed hard (when Python's own cleanup never runs).
+    babysit = 'P=$1; shift; "$@" & D=$!; while kill -0 "$P" 2>/dev/null; do sleep 1; done; kill "$D"'
+    proc = subprocess.Popen(["/bin/sh", "-c", babysit, "sh", str(os.getpid()), *dns_sd],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    atexit.register(proc.terminate)
+    return name
 
 
 def main():
@@ -289,15 +405,26 @@ def main():
     args = ap.parse_args()
 
     if args.lan:
-        ip = lan_ip()
-        cert, key = ensure_dev_cert(ip)
-        print(f"\n  Dashboard:  https://{ip}:{args.port}/")
-        print(f"  Phone:      https://{ip}:{args.port}/relay")
-        print("  Your browser will warn about the certificate (it is self-made). Choose 'visit anyway'.\n")
-        uvicorn.run(app, host="0.0.0.0", port=args.port, ssl_certfile=cert, ssl_keyfile=key, log_level="warning")
+        ips = lan_addresses()
+        cert, key = ensure_dev_cert(ips)
+        name = advertise(args.port, ips, cert_fingerprint(cert))
+        host = url_host(ips[0])
+        print(f"\n  Addresses:   {', '.join(ips)}")
+        print(f"  Dashboard:   https://{host}:{args.port}/")
+        print(f"  iPhone app:  open GlassGuard; it finds '{name}' by itself" if name else
+              f"  iPhone app:  tap 'Enter address' and type {host}:{args.port}")
+        print(f"  Browser:     https://{host}:{args.port}/relay  (accept the certificate warning)\n")
+        # Listen on IPv4 AND IPv6 at once, so IPv6-only hotspots work too.
+        if socket.has_dualstack_ipv6():
+            sock = socket.create_server(("::", args.port), family=socket.AF_INET6, dualstack_ipv6=True)
+        else:
+            sock = socket.create_server(("0.0.0.0", args.port))
+        config = uvicorn.Config(app, ssl_certfile=cert, ssl_keyfile=key, log_level="warning")
+        uvicorn.Server(config).run(sockets=[sock])
     else:
         print(f"\n  Dashboard:  http://localhost:{args.port}/")
-        print(f"  Camera:     http://localhost:{args.port}/relay   (this computer's webcam)\n")
+        print(f"  Camera:     http://localhost:{args.port}/relay   (or use the camera button on the dashboard)")
+        print("  Phones:     restart with --lan\n")
         uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 
 

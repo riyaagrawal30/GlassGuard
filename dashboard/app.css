@@ -34,7 +34,7 @@ figure img, figure video { display: block; width: 100%; aspect-ratio: 16 / 9; ob
 .hint { color: var(--warn); }
 
 .panels { display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 16px; }
-@media (min-width: 900px) { .panels { grid-template-columns: repeat(3, 1fr); } }
+@media (min-width: 900px) { .panels { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); } }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
 .toggle { display: flex; gap: 10px; align-items: center; padding: 6px 0; cursor: pointer; }
 .toggle input { width: 20px; height: 20px; accent-color: var(--accent); }
