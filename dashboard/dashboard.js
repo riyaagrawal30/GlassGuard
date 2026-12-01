@@ -5,9 +5,27 @@
 const $ = (id) => document.getElementById(id);
 let settingsLoaded = false;
 
-// The two previews are Motion-JPEG streams: an <img> keeps updating by itself.
-$("raw").src = "/video/raw.mjpg";
-$("blurred").src = "/video/blurred.mjpg";
+// The two previews: ask the server for the newest frame, show it, ask again (see preview.js).
+new GGPreview({
+  blurredImg: $("blurred"),
+  rawImg: $("raw"),
+  onInfo: ({ ageMs, status }) => status === "missing"
+    ? setPill("pill-delay", "Preview: on hold (no camera frames)", "warn")   // the hold frame's age isn't lag
+    : setPill("pill-delay", `Preview delay ${ageMs} ms`, ageMs > 500 ? "warn" : "good"),
+});
+
+// This computer's camera, sent from this same page (no background tab, so no browser slow-down).
+const camera = new GGCamera({
+  video: $("local-video"),
+  onStatus: (text) => { $("cam-status").textContent = text; },
+});
+$("cam-start").addEventListener("click", async () => {
+  const [short, fps] = $("cam-quality").value.split(",").map(Number);
+  if (await camera.start({ facing: "user", short, fps })) { $("cam-start").disabled = true; $("cam-stop").disabled = false; }
+});
+$("cam-stop").addEventListener("click", () => {
+  camera.stop(); $("cam-start").disabled = false; $("cam-stop").disabled = true;
+});
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {

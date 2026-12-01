@@ -24,6 +24,7 @@
       <span class="pill" id="pill-input">Camera: –</span>
       <span class="pill" id="pill-fps">– fps</span>
       <span class="pill" id="pill-latency">p50 – / p95 – ms</span>
+      <span class="pill" id="pill-delay" title="How old the blurred frame is when it reaches this screen">Preview delay –</span>
       <span class="pill" id="pill-failclosed">Fail-closed: 0</span>
       <span class="pill" id="pill-stream">Stream: idle</span>
     </div>
@@ -40,9 +41,26 @@
         <img id="blurred" alt="Blurred output preview">
       </figure>
     </section>
-    <p class="hint" id="no-input">No camera connected yet. Open <a href="/relay">/relay</a> on your phone or on this computer to send video.</p>
+    <p class="hint" id="no-input">No camera connected yet. Open the GlassGuard app on your iPhone, or press "Start this computer's camera" below.</p>
 
     <section class="panels">
+      <div class="panel">
+        <h2>Camera on this device</h2>
+        <video id="local-video" autoplay playsinline muted hidden></video>
+        <label>Quality
+          <select id="cam-quality">
+            <option value="480,15">480p, 15 fps</option>
+            <option value="720,15" selected>720p, 15 fps</option>
+            <option value="720,30">720p, 30 fps</option>
+          </select>
+        </label>
+        <div class="buttons">
+          <button id="cam-start" class="primary">Start this computer's camera</button>
+          <button id="cam-stop" disabled>Stop</button>
+        </div>
+        <p class="note" id="cam-status">Sends this computer's webcam from this page, so no second tab is needed.</p>
+      </div>
+
       <div class="panel">
         <h2>What to hide</h2>
         <label class="toggle"><input type="checkbox" data-cat="faces"> Bystander faces</label>
@@ -85,6 +103,8 @@
     </section>
   </main>
 
+  <script src="/static/camera.js"></script>
+  <script src="/static/preview.js"></script>
   <script src="/static/dashboard.js"></script>
   <script src="/static/register-sw.js"></script>
 </body>

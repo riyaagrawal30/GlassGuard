@@ -8,9 +8,15 @@ Plain HTML, CSS and JavaScript, with no build step. The server in `server/app.py
 
 | File | What it does |
 |---|---|
-| `index.html` + `dashboard.js` | Streamer dashboard at `/`. Shows raw and blurred video side by side, the category toggles, the blur-strength slider, live status (camera connected, fps, p50/p95 latency, fail-closed count) and stream start/stop with a health readout. |
-| `relay.html` + `relay.js` | Camera relay at `/relay`. Open it on a phone, or on this laptop, to send the camera to the server. This is the phone-camera fallback and the first version of the phone app (see `phone_app/README.md`). |
+| `index.html` + `dashboard.js` | Streamer dashboard at `/`. Shows raw and blurred video side by side, the category toggles, the blur-strength slider, live status (camera connected, fps, p50/p95 latency, **preview delay**, fail-closed count) and stream start/stop. Also has a **"Start this computer's camera"** button, so a laptop only needs this one tab. |
+| `preview.js` | Shows the two previews. It asks the server for the newest frame, shows it, then asks again, so a slow connection lowers the frame rate instead of adding delay. |
+| `camera.js` | Shared camera sender, used by the dashboard and the relay page: camera → JPEG → WebSocket (or HTTP if the WebSocket is refused). At most 2 frames are ever unanswered. |
+| `relay.html` + `relay.js` | Browser camera page at `/relay`, for phones without the iPhone app. |
 | `app.css` | Shared dark styling. One column on phones, side by side on wider screens. |
-| `manifest.webmanifest`, `sw.js`, `register-sw.js`, `icons/` | Let the pages be **installed as an app** (Add to Home Screen on a phone, Install in desktop Chrome or Edge). The service worker only caches the page files, never video or status. |
+| `manifest.webmanifest`, `sw.js`, `register-sw.js`, `icons/` | Let the pages be installed as a web app. The service worker only caches the page files, never video or status. |
 
-Not built yet: **tap-to-unblur.** It needs track IDs from `detectors/faces.py` (the faces and tracking lead's work). Once those exist, a tap on the blurred preview will send the tap position to the server, which will toggle that track ID.
+**Why "keep the page in front".** Browsers slow a background tab down to about one timer tick per second. A camera page sitting in a background tab therefore sends about 1 frame per second, which looks like huge lag. Use the dashboard's own camera button on a laptop, or the iPhone app on a phone.
+
+**After updating the code,** if the dashboard looks old, press Cmd+Shift+R once. The server now tells browsers to always check for newer files, so after that one refresh it updates by itself.
+
+Not built yet: **tap-to-unblur.** It needs track IDs from `detectors/faces.py` (the faces and tracking lead's work).
