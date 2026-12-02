@@ -46,6 +46,18 @@ Download the [English PP-OCRv3 model](https://huggingface.co/opencv/opencv_zoo/b
 
 To try the detector locally, run `python -m pipeline.preview --show-raw` and hold up a sign with staged text. Compare the raw and blurred preview windows.
 
+### License plate detector weights
+
+Download the pretrained YOLOv8 model from the repository root:
+
+```bash
+mkdir -p models
+curl -fL 'https://huggingface.co/ml-debi/yolov8-license-plate-detection/resolve/main/best.onnx' \
+  -o models/license_plate_yolov8.onnx
+```
+
+The Plates, text and screens toggle enables both text and plate detection. Without the plate model file, the text detector still runs. To test the dedicated plate detector locally, use `python -m pipeline.preview --show-raw --no-demo-box` and hold up a mock plate.
+
 ## Working agreements
 
 - One branch per person. Only working code merges into `main`, and `main` must always run. Merge through pull requests.
