@@ -1,11 +1,9 @@
 // Where frames come from. Owner: Aryan.
 //
 // In plain words: anything that can hand the app a stream of pictures is a FrameSource.
-// - PhoneCameraSource: the iPhone's back camera (the phone-camera fallback in the doc).
-// - TestPatternSource: a moving fake picture, for the simulator (which has no camera)
-//   and for testing without pointing the camera at anyone.
-// The Ray-Ban Meta glasses will be a third FrameSource (Meta Wearables Device Access
-// Toolkit); nothing else in the app has to change when it arrives.
+// - PhoneCameraSource: the iPhone's camera, back or front (flip() switches, even mid-stream).
+// The Ray-Ban Meta glasses will be another FrameSource (Meta Wearables Device Access
+// Toolkit); the encoder, sender and recorder won't need to change when it arrives.
 
 import AVFoundation
 import CoreImage
@@ -23,8 +21,12 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     var onFrame: ((CIImage) -> Void)?
 
     private let queue = DispatchQueue(label: "glassguard.camera")
+    private let output = AVCaptureVideoDataOutput()
+    private var input: AVCaptureDeviceInput?
+    private(set) var position: AVCaptureDevice.Position = .back
     private var configured = false
     private var sending = false
+    private var paused = false
     private var minInterval: CFTimeInterval = 1.0 / 15
     private var lastFrame: CFTimeInterval = 0
 
@@ -43,7 +45,7 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     func start(fps: Int) { queue.async { self.minInterval = 1.0 / Double(fps); self.sending = true } }
     func stop() { queue.async { self.sending = false } }
 
-    /// Free the camera for Direct mode (only one part of the app can use it at a time).
+    /// Turn the camera off when another source is chosen (saves battery, frees the camera).
     func pause() { queue.async { self.paused = true; if self.session.isRunning { self.session.stopRunning() } } }
     func resume() {
         queue.async {
@@ -51,27 +53,56 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
             if self.configured && !self.session.isRunning { self.session.startRunning() }
         }
     }
-    private var paused = false
+
+    /// Switch between the back and front camera. Works mid-stream: frames keep flowing.
+    func flip(completion: ((AVCaptureDevice.Position) -> Void)? = nil) {
+        queue.async {
+            let target: AVCaptureDevice.Position = self.position == .back ? .front : .back
+            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: target),
+                  let newInput = try? AVCaptureDeviceInput(device: device) else { return }
+            self.session.beginConfiguration()
+            if let old = self.input { self.session.removeInput(old) }
+            if self.session.canAddInput(newInput) {
+                self.session.addInput(newInput)
+                self.input = newInput
+                self.position = target
+            } else if let old = self.input {
+                self.session.addInput(old)   // couldn't switch: keep the old camera
+            }
+            self.setPortrait()
+            self.session.commitConfiguration()
+            print("[GlassGuard] camera: now using the \(self.position == .front ? "front" : "back") camera")
+            let now = self.position
+            DispatchQueue.main.async { completion?(now) }
+        }
+    }
 
     private func configure() -> Bool {
         if configured { return true }
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
               let input = try? AVCaptureDeviceInput(device: device) else { return false }
         session.beginConfiguration()
         session.sessionPreset = .hd1280x720
-        if session.canAddInput(input) { session.addInput(input) }
-        let output = AVCaptureVideoDataOutput()
+        if session.canAddInput(input) { session.addInput(input); self.input = input }
         output.alwaysDiscardsLateVideoFrames = true   // never queue old frames
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.setSampleBufferDelegate(self, queue: queue)
         if session.canAddOutput(output) { session.addOutput(output) }
-        // Portrait frames, like the glasses produce.
-        if let connection = output.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
-            connection.videoRotationAngle = 90
-        }
+        setPortrait()
         session.commitConfiguration()
         configured = true
         return true
+    }
+
+    /// Portrait 720 x 1280 frames, upright for viewers (not mirrored, so text reads correctly),
+    /// for both cameras. A new camera gets a new connection, so this runs after every flip.
+    private func setPortrait() {
+        guard let connection = output.connection(with: .video) else { return }
+        if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false
+        }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -80,52 +111,5 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
         guard now - lastFrame >= minInterval * 0.9 else { return }   // keep to the chosen frame rate
         lastFrame = now
         onFrame?(CIImage(cvPixelBuffer: pixels))
-    }
-}
-
-final class TestPatternSource: FrameSource {
-    var onFrame: ((CIImage) -> Void)?
-
-    private let queue = DispatchQueue(label: "glassguard.pattern")
-    private var timer: DispatchSourceTimer?
-    private let began = Date()
-
-    func start(fps: Int) {
-        stop()
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: 1.0 / Double(fps))
-        timer.setEventHandler { [weak self] in
-            guard let self, let image = self.render() else { return }
-            self.onFrame?(image)
-        }
-        timer.resume()
-        self.timer = timer
-    }
-
-    func stop() {
-        timer?.cancel()
-        timer = nil
-    }
-
-    /// A 720 x 1280 portrait picture: green background, a moving "face" and a fake plate.
-    func render() -> CIImage? {
-        let size = CGSize(width: 720, height: 1280)
-        let t = Date().timeIntervalSince(began)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-            UIColor(red: 0.16, green: 0.35, blue: 0.24, alpha: 1).setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            let x = size.width / 2 + size.width / 3 * CGFloat(sin(t))
-            UIColor(red: 0.9, green: 0.72, blue: 0.6, alpha: 1).setFill()
-            ctx.cgContext.fillEllipse(in: CGRect(x: x - 120, y: 420, width: 240, height: 240))
-            let big: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 72), .foregroundColor: UIColor.white]
-            ("ABC 1234" as NSString).draw(at: CGPoint(x: 190, y: 1040), withAttributes: big)
-            let clock = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-            let small: [NSAttributedString.Key: Any] = [.font: UIFont.monospacedDigitSystemFont(ofSize: 44, weight: .semibold),
-                                                        .foregroundColor: UIColor.white]
-            (clock as NSString).draw(at: CGPoint(x: 40, y: 80), withAttributes: small)
-        }
-        return image.cgImage.map { CIImage(cgImage: $0) }
     }
 }

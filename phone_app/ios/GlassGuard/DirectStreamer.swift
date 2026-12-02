@@ -1,6 +1,7 @@
-// Streams the phone's camera straight to Twitch or Kick. No laptop. Owner: Aryan.
+// Streams the phone's camera straight to Twitch. No laptop. Owner: Aryan.
 //
-// In plain words: camera -> H264Encoder (the iPhone's video chip) -> RTMPPublisher -> Twitch/Kick.
+// In plain words: camera -> H264Encoder (the iPhone's video chip) -> RTMPPublisher -> Twitch.
+// With "Save a copy" on, the same compressed frames also go to a StreamRecorder (an MP4 on the phone).
 // This is what OBS does on the laptop, done on the phone with Apple's own frameworks
 // (no outside library).
 //
@@ -12,15 +13,9 @@
 import AVFoundation
 import SwiftUI
 
-enum StreamPlatform: String, CaseIterable, Identifiable {
-    case twitch = "Twitch"
-    case kick = "Kick"
-    var id: String { rawValue }
-    /// Twitch over RTMPS (encrypted) on port 443: the stream key isn't sent in the clear, and
-    /// networks that block RTMP's usual port 1935 (common on campus Wi-Fi) still let it through.
-    var defaultURL: String { self == .twitch ? "rtmps://live.twitch.tv:443/app" : "" }
-    var urlHint: String { self == .twitch ? "rtmps://live.twitch.tv:443/app" : "Kick Stream URL (rtmps://…/app/)" }
-}
+/// Twitch's ingest over RTMPS (encrypted) on port 443: the stream key isn't sent in the clear,
+/// and networks that block RTMP's usual port 1935 (common on campus Wi-Fi) still let it through.
+let twitchIngestURL = "rtmps://live.twitch.tv:443/app"
 
 enum DirectState: Equatable {
     case idle, starting, live, failed(String)
@@ -45,14 +40,14 @@ enum DirectState: Equatable {
 
 @MainActor
 final class DirectStreamer: ObservableObject {
-    @Published var platform: StreamPlatform {
-        didSet {
-            UserDefaults.standard.set(platform.rawValue, forKey: "directPlatform")
-            if serverURL.isEmpty || serverURL == oldValue.defaultURL { serverURL = platform.defaultURL }
-        }
-    }
-    @Published var serverURL: String { didSet { UserDefaults.standard.set(serverURL, forKey: "directURL") } }
+    /// Twitch, except in the developer self-test (a test receiver on the Mac).
+    private(set) var serverURL = twitchIngestURL
     @Published var testMode = true
+    /// Also save the stream as a video on the phone (off by default; deleted after 14 days).
+    @Published var saveCopy = UserDefaults.standard.bool(forKey: "saveCopy") {
+        didSet { UserDefaults.standard.set(saveCopy, forKey: "saveCopy") }
+    }
+    @Published private(set) var usingFrontCamera = false
     @Published private(set) var keySet = StreamKey.isSet
     @Published private(set) var state: DirectState = .idle {
         didSet { if case let .failed(reason) = state { detail = reason } }   // always show why
@@ -60,25 +55,20 @@ final class DirectStreamer: ObservableObject {
     @Published private(set) var detail = "Save your stream key, then press Start. Test mode is on, so nobody can watch."
     @Published private(set) var cameraReady = false
 
-    /// The Direct screen's own camera (the laptop screen's camera is paused while this one runs).
     let camera = PhoneCameraSource()
+    /// Called when a saved copy has been finished (so the Recordings tab can refresh).
+    var onRecordingSaved: (() -> Void)?
 
     static let width: Int32 = 720, height: Int32 = 1280, fps = 30, bitRate = 2_500_000
     private var encoder: H264Encoder?
     private var publisher: RTMPPublisher?
+    private var recorder: StreamRecorder?
     private var startTime: CFTimeInterval = 0
     private var sent = 0, skipped = 0, bytes = 0
     private var statsTimer: Timer?
     /// For the developer self-test only: a stream name used instead of the Keychain key.
     private var selfTestName: String?
 
-    init() {
-        let saved = StreamPlatform(rawValue: UserDefaults.standard.string(forKey: "directPlatform") ?? "") ?? .twitch
-        platform = saved
-        let url = UserDefaults.standard.string(forKey: "directURL") ?? saved.defaultURL
-        // Earlier builds defaulted to unencrypted rtmp:// for Twitch; move those to the RTMPS default.
-        serverURL = url == "rtmp://live.twitch.tv/app" ? StreamPlatform.twitch.defaultURL : url
-    }
 
     func saveKey(_ key: String) {
         StreamKey.save(key.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -92,10 +82,19 @@ final class DirectStreamer: ObservableObject {
         if cameraReady { camera.resume(); return }
         let ok = await withCheckedContinuation { done in camera.prepare { done.resume(returning: $0) } }
         cameraReady = ok
-        if !ok { state = .failed("Camera access is off. Turn it on in Settings > GlassGuard.") }
+        if !ok {
+            state = .failed(AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+                            ? "No camera found on this device."
+                            : "Camera access is off. Turn it on in Settings > GlassGuard.")
+        }
     }
 
     func detachCamera() { camera.pause() }
+
+    /// Back <-> front camera. Works mid-stream (and mid-recording).
+    func flipCamera() {
+        camera.flip { [weak self] position in self?.usingFrontCamera = position == .front }
+    }
 
     // MARK: - Streaming
 
@@ -115,7 +114,7 @@ final class DirectStreamer: ObservableObject {
         }
         state = .starting
         detail = "Connecting to \(URLComponents(string: serverURL)?.host ?? serverURL)…"
-        let name = (testMode && platform == .twitch && selfTestName == nil) ? key + "?bandwidthtest=true" : key
+        let name = (testMode && selfTestName == nil) ? key + "?bandwidthtest=true" : key
         do {
             try await publisher.connectAndPublish(streamKey: name, width: Int(Self.width), height: Int(Self.height),
                                                   fps: Self.fps, bitRate: Self.bitRate)
@@ -130,8 +129,11 @@ final class DirectStreamer: ObservableObject {
         }
 
         let encoder = H264Encoder(width: Self.width, height: Self.height, fps: Self.fps, bitRate: Self.bitRate)
+        let recorder = saveCopy ? StreamRecorder() : nil   // same frames, also saved on the phone
+        self.recorder = recorder
         encoder.onFrame = { [weak self, weak publisher] frame in
             publisher?.send(frame)
+            recorder?.append(frame)
             Task { @MainActor in self?.sent += 1; self?.bytes += frame.data.count }
         }
         publisher.onClosed = { [weak self] reason in
@@ -175,7 +177,7 @@ final class DirectStreamer: ObservableObject {
 
     /// Developer self-test, launched from the Mac with:
     ///   -glassguard-direct-selftest rtmp://<mac>:1935/live selftest
-    /// Streams to a test receiver on the Mac instead of Twitch/Kick; the Keychain key is not used.
+    /// Streams to a test receiver on the Mac instead of Twitch; the Keychain key is not used.
     func runSelfTest(url: String, name: String) async {
         selfTestName = name
         serverURL = url
@@ -186,7 +188,6 @@ final class DirectStreamer: ObservableObject {
 
     /// Developer check: Twitch bandwidth-test stream (nobody can watch) with the key saved on the phone.
     func runTwitchTest(url: String) async {
-        platform = .twitch
         serverURL = url
         testMode = true
         print("[GlassGuard] direct: Twitch test stream, key saved on phone: \(keySet ? "yes" : "NO")")
@@ -198,8 +199,9 @@ final class DirectStreamer: ObservableObject {
         let seconds = max(1, CACurrentMediaTime() - startTime)
         let fps = Double(sent) / seconds
         let kbps = Double(bytes) * 8 / seconds / 1000
-        let mode = selfTestName != nil ? "Self-test" : (testMode && platform == .twitch ? "Test stream (nobody can watch)" : "LIVE")
+        let mode = selfTestName != nil ? "Self-test" : (testMode ? "Test stream (nobody can watch)" : "LIVE on Twitch")
         detail = String(format: "%@ · %.0f fps · %.0f kbit/s · %d skipped", mode, fps, kbps, skipped)
+            + (recorder != nil ? " · saving a copy" : "")
         if Int(seconds) % 5 == 0 { print("[GlassGuard] direct: \(detail)") }
     }
 
@@ -217,6 +219,12 @@ final class DirectStreamer: ObservableObject {
         camera.onFrame = nil
         encoder?.invalidate(); encoder = nil
         publisher?.close(); publisher = nil
+        if let recorder {
+            self.recorder = nil
+            recorder.finish { [weak self] url in
+                if url != nil { self?.onRecordingSaved?() }
+            }
+        }
     }
 }
 

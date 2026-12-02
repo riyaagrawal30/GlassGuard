@@ -43,7 +43,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from pipeline.pipeline import Pipeline
+from pipeline.preview import test_pattern
 from pipeline.publish import Publisher, ffmpeg_available, load_stream_config
+from server import recorder as rec
 
 ROOT = Path(__file__).resolve().parent.parent
 DASHBOARD = ROOT / "dashboard"
@@ -77,7 +79,7 @@ class LiveSession:
         self.pipeline = Pipeline()
         self.publisher = None
         self._cond = threading.Condition()
-        self._pending = None          # (jpeg bytes, arrival time) waiting to be processed
+        self._pending = None          # (jpeg bytes or decoded frame, arrival time) waiting to be processed
         # Newest previews, replaced as ONE tuple so a reader never sees a mix of two frames:
         # (version, blurred jpeg, raw jpeg or None, arrival time, gate status)
         self.preview = (0, None, None, 0.0, None)
@@ -85,25 +87,78 @@ class LiveSession:
         self.dropped = 0
         self.sources = 0              # open camera connections
         self.last_result = None
+        self.recorder = rec.Recorder()   # off until the streamer turns it on
+        self.camera = None               # "webcam" / "test" while the laptop's own camera feeds the pipeline
+        self._camera_stop = threading.Event()
         threading.Thread(target=self._worker, daemon=True).start()
         threading.Thread(target=self._watchdog, daemon=True).start()
+        threading.Thread(target=self._cleanup_loop, daemon=True).start()
 
-    def submit(self, jpeg):
+    def submit(self, jpeg_or_frame):
+        """A new input frame: JPEG bytes (phone, browser) or an already-decoded image (laptop camera)."""
         with self._cond:
             if self._pending is not None:
                 self.dropped += 1
-            self._pending = (jpeg, time.monotonic())
+            self._pending = (jpeg_or_frame, time.monotonic())
             self.last_input_at = time.monotonic()
             self._cond.notify()
+
+    # ---- the laptop's own camera (started from the phone app's "Laptop webcam" choice) ----
+
+    def start_camera(self, kind="webcam", index=0):
+        """kind "webcam": this computer's camera. kind "test": a moving test picture (no camera needed)."""
+        self.stop_camera()
+        if kind == "webcam":
+            cap = cv2.VideoCapture(index)
+            if not cap.isOpened():
+                raise RuntimeError("Couldn't open the laptop's camera. On macOS, allow camera access for "
+                                   "the app that started the server (System Settings > Privacy & Security > Camera).")
+        else:
+            cap = None
+        self._camera_stop = threading.Event()
+        self.camera = kind
+        threading.Thread(target=self._camera_loop, args=(cap, self._camera_stop), daemon=True).start()
+
+    def stop_camera(self):
+        self._camera_stop.set()
+        self.camera = None
+
+    def _camera_loop(self, cap, stop):
+        began = time.monotonic()
+        try:
+            while not stop.is_set():
+                if cap is None:
+                    frame = test_pattern(time.monotonic() - began)
+                    time.sleep(1 / 30)
+                else:
+                    ok, frame = cap.read()
+                    if not ok:
+                        time.sleep(0.05)
+                        continue
+                self.submit(frame)
+        finally:
+            if cap is not None:
+                cap.release()
+
+    def _cleanup_loop(self):
+        """Delete recordings older than 14 days: now, then every hour."""
+        while True:
+            removed = rec.delete_old()
+            if removed:
+                print(f"  Deleted {removed} recording(s) older than {rec.KEEP_DAYS} days", flush=True)
+            time.sleep(3600)
 
     def _worker(self):
         while True:
             with self._cond:
                 while self._pending is None:
                     self._cond.wait()
-                jpeg, arrived = self._pending
+                data, arrived = self._pending
                 self._pending = None
-            frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)  # None if broken
+            if isinstance(data, np.ndarray):
+                frame = data
+            else:
+                frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)  # None if broken
             result = self.pipeline.process(frame, arrived_at=arrived)
             self._publish(result, raw_frame=frame, arrived=arrived)
 
@@ -120,6 +175,8 @@ class LiveSession:
         self.last_result = result
         if self.publisher is not None:
             self.publisher.send(result.frame)   # gated frame only
+        if self.recorder.enabled:
+            self.recorder.write(result.frame, raw_frame)   # only when the streamer turned recording on
         safe = preview_jpeg(result.frame)
         raw = preview_jpeg(raw_frame) if raw_frame is not None else None
         if safe is not None:
@@ -134,7 +191,9 @@ class LiveSession:
                 "connections": self.sources,
                 "seconds_since_frame": round(time.monotonic() - self.last_input_at, 1) if self.last_input_at else None,
                 "dropped": self.dropped,
+                "laptop_camera": self.camera,
             },
+            "recording": self.recorder.status(),
             "pipeline": {**s, "last_status": r.status if r else None, "last_reason": r.reason if r else "",
                          "last_boxes": len(r.boxes) if r else 0},
             "settings": self.pipeline.settings(),
@@ -319,6 +378,79 @@ def stream_stop():
         session.publisher = None
         return st
     return {"state": "idle"}
+
+
+# ---------- the laptop's own camera (the phone app's "Laptop webcam" choice) ----------
+
+class Source(BaseModel):
+    camera: str = "off"   # "webcam" (this computer's camera), "test" (moving test picture) or "off"
+    index: int = 0        # which camera, if the computer has more than one
+
+
+@app.post("/api/source")
+def set_source(s: Source):
+    if s.camera == "off":
+        session.stop_camera()
+    elif s.camera in ("webcam", "test"):
+        try:
+            session.start_camera(s.camera, s.index)
+        except RuntimeError as e:
+            return JSONResponse({"error": str(e)}, status_code=409)
+    else:
+        return JSONResponse({"error": "camera must be webcam, test or off"}, status_code=400)
+    return {"camera": session.camera}
+
+
+# ---------- recordings (opt-in, deleted after 14 days) ----------
+
+def from_this_computer(request: Request):
+    """Recordings include the ORIGINAL (unblurred) video, so listing, downloading and deleting
+    them only works from the laptop itself, never from another device on the Wi-Fi."""
+    host = request.client.host if request.client else ""
+    return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+class RecordingSwitch(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/recording")
+def set_recording(r: RecordingSwitch):
+    try:
+        session.recorder.start() if r.enabled else session.recorder.stop()
+    except RuntimeError as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
+    return session.recorder.status()
+
+
+@app.get("/api/recordings")
+def list_recordings(request: Request):
+    local = from_this_computer(request)
+    return {"local": local, "keep_days": rec.KEEP_DAYS, "recording": session.recorder.status(),
+            "recordings": rec.list_recordings() if local else []}
+
+
+@app.get("/recordings/{recording_id}/{kind}.mp4")
+def download_recording(recording_id: str, kind: str, request: Request):
+    if not from_this_computer(request):
+        return JSONResponse({"error": "Download recordings on the laptop itself."}, status_code=403)
+    path = rec.recording_path(recording_id, kind)
+    if path is None:
+        return JSONResponse({"error": "No such recording."}, status_code=404)
+    return FileResponse(path, media_type="video/mp4", filename=f"GlassGuard {recording_id} {kind}.mp4")
+
+
+@app.delete("/api/recordings/{recording_id}")
+def delete_recording(recording_id: str, request: Request):
+    if not from_this_computer(request):
+        return JSONResponse({"error": "Delete recordings on the laptop itself."}, status_code=403)
+    if session.recorder.enabled and session.recorder.session and session.recorder.session.name == recording_id:
+        return JSONResponse({"error": "That recording is still in progress."}, status_code=409)
+    return {"deleted": rec.delete_recording(recording_id)}
+
+
+# Finish any recording properly (so the MP4 files are playable) when the server shuts down.
+atexit.register(session.recorder.stop)
 
 
 # ---------- running it ----------

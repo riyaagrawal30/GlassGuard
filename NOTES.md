@@ -40,27 +40,21 @@ I also found the browser was showing old copies of the dashboard files after upd
 - `/` is the streamer dashboard: raw and blurred side by side, toggles, blur strength, fps, p50/p95 latency, preview delay, the fail-closed counter and stream health. It can also send this computer's own camera.
 - `/relay` is a browser camera page for phones without the app.
 
-**The iPhone app (`phone_app/ios/`).** A native Swift app, installed from Xcode onto my phone.
-- It finds the server with Bonjour, so there's no address to type.
-- It trusts the server's self-made certificate only if it matches the fingerprint the server announced, so there's no certificate warning, and another device can't pretend to be my server.
-- It sends camera frames to `/ws/ingest` with at most 2 unanswered, so no delay builds up. "What viewers see" pulls the blurred frames back from `/ws/preview` and shows how far behind they are.
-- Frames come from a `FrameSource`: the phone camera or a test pattern (the simulator has no camera). The Ray-Ban Meta glasses will be one more `FrameSource`; nothing else has to change.
-- `server/fake_phone.py` still sends test frames when no phone is around.
-
-**Direct mode (no laptop).** A switch in the app streams the camera straight to Twitch or Kick.
-- The iPhone's hardware encoder (VideoToolbox) compresses the video to H.264.
-- A small RTMP client I wrote on Apple's networking sends it, the same protocol OBS uses.
-- I first tried a streaming library (HaishinKit), but with the packages it pulls in it was about 400 MB to download, over my phone hotspot, for features we don't use. So I wrote just the part we need instead.
-- The stream key lives in the iPhone's Keychain.
-- Nothing is blurred yet and there's no sound.
-- Tested on my iPhone with my real Twitch key in Test mode: Twitch accepted it ("Publishing") at 30 fps with no skipped frames. Kick is not tested yet.
-- The default Twitch address is `rtmps://…:443`: encrypted, so the key isn't sent in the clear, and campus Wi-Fi (which can block RTMP's usual port 1935) lets it through.
+**The iPhone app (`phone_app/ios/`).** A native Swift app with two tabs.
+- **Stream** has a "Stream from" picker:
+  - **Phone**: the camera streams straight to Twitch, with no laptop. The iPhone's hardware encoder makes H.264, and a small RTMPS client I wrote sends it. A flip button on the preview switches back and front camera mid-stream. Nothing is blurred in this mode yet.
+  - **Meta glasses**: a placeholder until we have the toolkit and the glasses.
+  - **Laptop webcam**: the phone finds my laptop with Bonjour and remote-controls it. The laptop turns on its webcam, blurs it, and streams to Twitch with the key in its `.env`.
+- The Twitch key for Phone streams lives in the iPhone's Keychain. The stream goes to `rtmps://…:443` (encrypted, and gets through campus Wi-Fi).
+- **Recordings**: with "Save a copy" on (off by default), phone streams are saved on the phone, and laptop streams are saved on the laptop as blurred + original. Both are deleted after 14 days. Laptop recordings can only be downloaded on the laptop itself, because the original is unblurred.
+- I first tried a streaming library (HaishinKit), but it pulled in about 400 MB of packages, so I wrote only the part we need.
 
 **How I tested it.** `python -m pipeline.test_pipeline` runs 10 tests. They check the gate with a crashing detector, garbage boxes, a slow detector, broken and missing frames, and a detector that tries to change the frame. They also check that the key never shows up. I also ran the server with the fake phone: about 15 fps, around 5 ms per frame, no fail-closed frames while sending, and a hold frame once it stopped.
 
 **Not done yet.**
 - Tap-to-unblur needs track IDs from the faces detector.
 - The glasses source in the iPhone app (Meta Wearables Device Access Toolkit).
+- The team agreeing to update CLAUDE.md's "never store raw frames" for the opt-in recordings.
 - A pairing code so only my phone can connect when using `--lan`.
 - A real Twitch/Kick test stream. Direct publishing also needs `brew install ffmpeg`.
 

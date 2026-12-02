@@ -33,7 +33,9 @@ from dotenv import load_dotenv
 
 from pipeline.blur import blur_full, placeholder_frame
 
-TWITCH_DEFAULT_URL = "rtmp://live.twitch.tv/app"
+# Encrypted RTMPS on port 443: the key isn't sent in the clear, and it gets through
+# networks (like campus Wi-Fi) that block RTMP's usual port 1935.
+TWITCH_DEFAULT_URL = "rtmps://live.twitch.tv:443/app"
 
 
 @dataclass

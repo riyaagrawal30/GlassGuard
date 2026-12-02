@@ -56,3 +56,16 @@ button:disabled { opacity: .5; cursor: default; }
 .relay main { max-width: 640px; }
 .relay figure video { aspect-ratio: 9 / 16; max-height: 60vh; }
 .big-status { font-size: 18px; font-weight: 600; margin: 12px 0 4px; }
+
+/* tabs and recordings */
+.tabs { display: flex; gap: 4px; }
+.tab { flex: none; padding: 6px 14px; font-weight: 600; border-radius: 999px; background: transparent; }
+.tab.active { background: var(--panel); border-color: var(--accent); color: var(--accent); }
+#tab-recordings { display: grid; gap: 12px; }
+#tab-recordings[hidden], #tab-live[hidden] { display: none; }
+.rec-table { width: 100%; border-collapse: collapse; }
+.rec-table th, .rec-table td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); }
+.rec-table th { color: var(--muted); font-weight: 600; font-size: 13px; }
+.rec-table a { font-weight: 600; }
+.rec-table button { flex: none; padding: 6px 10px; font-size: 13px; }
+.pill[data-state="rec"] { border-color: var(--bad); color: var(--bad); }
