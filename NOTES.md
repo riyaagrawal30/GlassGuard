@@ -47,6 +47,10 @@ I also found the browser was showing old copies of the dashboard files after upd
   - **Laptop webcam**: the phone finds my laptop with Bonjour and remote-controls it. The laptop turns on its webcam, blurs it, and streams to Twitch with the key in its `.env`.
 - The Twitch key for Phone streams lives in the iPhone's Keychain. The stream goes to `rtmps://…:443` (encrypted, and gets through campus Wi-Fi).
 - **Recordings**: with "Save a copy" on (off by default), phone streams are saved on the phone, and laptop streams are saved on the laptop as blurred + original. Both are deleted after 14 days. Laptop recordings can only be downloaded on the laptop itself, because the original is unblurred.
+- **Before going live:**
+  - **Hide** buttons (People, Plates, Text, Location). In Laptop webcam mode they switch the laptop pipeline's categories.
+  - **Guest face scan**: Apple's face finder checks there's one face. The guest must agree. Faces are numbered, never named, kept in memory only, and deleted when the live stream ends. Not used for blurring until the faces model is in.
+  - **Live on Twitch** (the default, with a confirmation) or **Private test**.
 - I first tried a streaming library (HaishinKit), but it pulled in about 400 MB of packages, so I wrote only the part we need.
 
 **How I tested it.** `python -m pipeline.test_pipeline` runs 10 tests. They check the gate with a crashing detector, garbage boxes, a slow detector, broken and missing frames, and a detector that tries to change the frame. They also check that the key never shows up. I also ran the server with the fake phone: about 15 fps, around 5 ms per frame, no fail-closed frames while sending, and a hold frame once it stopped.

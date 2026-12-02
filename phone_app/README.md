@@ -14,9 +14,19 @@ It has two tabs: **Stream** (go live on Twitch) and **Recordings** (saved copies
 | **Meta glasses** | Placeholder. It needs the Meta Wearables Device Access Toolkit and a pair of glasses. | – |
 | **Laptop webcam** | The phone is a remote control. The laptop running `python -m server.app --lan` turns on its webcam, blurs it, and streams to Twitch with the key in **its** `.env`. The phone shows the blurred result. | ✅ |
 
-Settings:
-- **Twitch stream key** (Phone source): typed once and stored in the iPhone's Keychain (Apple's encrypted password store). It's never shown, logged or saved to a file, and only ever sent to Twitch. Pressing Start saves a typed key automatically.
-- **Test mode**, on by default: Twitch receives the stream but nobody can watch it. Check it in [Twitch Inspector](https://inspector.twitch.tv/).
+Before going live:
+- **Hide** (People · Plates · Text · Location): tap to choose what to blur. With **Laptop webcam** these switch the laptop pipeline's categories on and off (`faces`, `text_plates`, `location`). With **Phone** they're saved for when blurring runs on the phone. The detectors themselves are teammates' work.
+- **Guests (not blurred)** → **Scan**: the preview shows the phone camera with a face guide (also in Laptop webcam mode); point it at the guest and tap Scan.
+  - Apple's built-in face finder checks there's exactly one face, and the app crops it.
+  - Tick "This person agreed…", then add them as Guest 1, 2… with **no names**.
+  - Following the product doc, faces are kept **in memory only** (never saved) and **deleted when a live stream ends**. Long-press a guest to remove them.
+  - They aren't used for blurring yet: the faces lead's model will turn each face into numbers and keep only those.
+- **Live on Twitch | Private test**:
+  - **Live** is the default and goes out on your channel for anyone to watch. The app asks you to confirm first, and reminds you nothing is blurred in Phone mode.
+  - **Private test** is Twitch's bandwidth test: Twitch receives the stream but nobody can watch it.
+
+⚙︎ **Stream settings** (top right):
+- **Twitch stream key** (Phone source): from dashboard.twitch.tv → Settings → Stream. It's stored in the iPhone's Keychain, never shown or logged, and only ever sent to Twitch. If no key is saved, Go live opens this sheet first.
 - **Save a copy**, off by default: also saves the stream as a video, deleted after 14 days. See below.
 
 The stream goes to `rtmps://live.twitch.tv:443/app`. That's encrypted, so the key isn't sent in the clear, and port 443 gets through campus Wi-Fi that blocks RTMP's usual port 1935.
@@ -50,7 +60,8 @@ With **Save a copy** on:
 | File | What it does |
 |---|---|
 | `GlassGuardApp.swift` | Starts the app with its two tabs, and runs the 14-day clean-up on every launch. |
-| `StreamView.swift` | The Stream tab: source picker, preview with the flip button, settings, Start/Stop. |
+| `StreamView.swift` | The Stream tab (source picker, preview with flip button, Live / Private test, Go live with confirmation) and the ⚙︎ settings sheet. |
+| `HideAndGuests.swift` | The Hide buttons and the guest face scan, with guests kept in memory only. |
 | `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Skips frames (instead of queueing them) on a slow network. |
 | `FrameSources.swift` | The phone camera, back or front. `flip()` swaps cameras mid-stream and keeps portrait 720×1280, not mirrored. |
 | `H264Encoder.swift` | The iPhone's hardware video encoder (VideoToolbox): H.264, 30 fps, 2.5 Mbit/s, a keyframe every 2 s. |
@@ -100,4 +111,5 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-direct-selftest rtmp://<mac>:1935/live selftest` | Phone camera → a test receiver on the Mac, e.g. `ffmpeg -listen 1 -i rtmp://[::]:1935/live/selftest -f null -` |
 | `-glassguard-twitch-test` | Phone camera → Twitch in Test mode, with the key saved on the phone |
 | `-glassguard-laptop-test` | The laptop's moving **test picture** (not its camera) → Twitch in Test mode |
+| `-glassguard-scan-check` | Opens and closes the guest scan, and logs whether the camera view stays connected |
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |

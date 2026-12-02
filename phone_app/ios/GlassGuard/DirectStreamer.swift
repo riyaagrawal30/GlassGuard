@@ -42,17 +42,23 @@ enum DirectState: Equatable {
 final class DirectStreamer: ObservableObject {
     /// Twitch, except in the developer self-test (a test receiver on the Mac).
     private(set) var serverURL = twitchIngestURL
-    @Published var testMode = true
+    /// false = LIVE on your Twitch channel (the default), true = private test (Twitch's
+    /// bandwidth test: Twitch receives it, nobody can watch).
+    @Published var testMode = UserDefaults.standard.object(forKey: "testMode") as? Bool ?? false {
+        didSet { if !developerRun { UserDefaults.standard.set(testMode, forKey: "testMode") } }
+    }
     /// Also save the stream as a video on the phone (off by default; deleted after 14 days).
     @Published var saveCopy = UserDefaults.standard.bool(forKey: "saveCopy") {
-        didSet { UserDefaults.standard.set(saveCopy, forKey: "saveCopy") }
+        didSet { if !developerRun { UserDefaults.standard.set(saveCopy, forKey: "saveCopy") } }
     }
     @Published private(set) var usingFrontCamera = false
+    /// True during a developer self-test: its settings are not saved, so the user's choices stay as they were.
+    var developerRun = false
     @Published private(set) var keySet = StreamKey.isSet
     @Published private(set) var state: DirectState = .idle {
         didSet { if case let .failed(reason) = state { detail = reason } }   // always show why
     }
-    @Published private(set) var detail = "Save your stream key, then press Start. Test mode is on, so nobody can watch."
+    @Published private(set) var detail = "Save your Twitch stream key, then go live."
     @Published private(set) var cameraReady = false
 
     let camera = PhoneCameraSource()

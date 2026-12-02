@@ -75,7 +75,18 @@ final class LaptopController: ObservableObject {
 
     // MARK: - Start / stop
 
-    func start(testMode: Bool, saveCopy: Bool) async {
+    /// Send the "Hide" choices to the laptop's pipeline (its category switches).
+    func applyHide(_ categories: [String: Bool]) async {
+        guard server?.reachable != false, session != nil else { return }
+        do {
+            try await post("/api/settings", ["enabled": categories])
+            print("[GlassGuard] laptop: hide settings sent \(categories.sorted { $0.key < $1.key })")
+        } catch {
+            print("[GlassGuard] laptop: couldn't send hide settings: \(error)")
+        }
+    }
+
+    func start(testMode: Bool, saveCopy: Bool, hide: [String: Bool]) async {
         guard let server, server.reachable != false else {
             state = .failed("No laptop found. Start it with: python -m server.app --lan (same Wi-Fi or hotspot).")
             return
@@ -83,6 +94,7 @@ final class LaptopController: ObservableObject {
         state = .starting
         detail = "Starting the laptop's camera…"
         do {
+            try await post("/api/settings", ["enabled": hide])   // what to blur
             try await post("/api/source", ["camera": useTestCamera ? "test" : "webcam"])
             if saveCopy {
                 detail = "Turning on recording on the laptop…"

@@ -105,7 +105,20 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
         }
     }
 
+    /// One still picture from the camera (for the guest face scan). Kept in memory only.
+    func snapshot(completion: @escaping (CGImage?) -> Void) {
+        queue.async { self.snapshotHandler = completion }
+    }
+    private var snapshotHandler: ((CGImage?) -> Void)?
+    private let snapshotContext = CIContext()
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if let handler = snapshotHandler, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            snapshotHandler = nil
+            let image = CIImage(cvPixelBuffer: pixels)
+            let still = snapshotContext.createCGImage(image, from: image.extent)   // copy: the camera reuses its buffers
+            DispatchQueue.main.async { handler(still) }
+        }
         guard sending, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = CACurrentMediaTime()
         guard now - lastFrame >= minInterval * 0.9 else { return }   // keep to the chosen frame rate
