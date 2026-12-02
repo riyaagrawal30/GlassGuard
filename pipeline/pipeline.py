@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from detectors import faces, plates, red_team, text_plates
+from detectors import faces, plates, red_team, screens, text_plates
 from pipeline.blur import DEFAULT_STRENGTH, blur_boxes, blur_full, placeholder_frame
 
 
@@ -44,7 +44,7 @@ def fixed_box_detect(frame):
 # so it filters the faces category rather than adding boxes of its own.
 DETECTORS = {
     "faces": [faces.detect],
-    "text_plates": [text_plates.detect, plates.detect],
+    "text_plates": [text_plates.detect, plates.detect, screens.detect],
     "location": [red_team.detect],
     "demo_box": [fixed_box_detect],
 }

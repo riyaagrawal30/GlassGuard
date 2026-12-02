@@ -58,6 +58,18 @@ curl -fL 'https://huggingface.co/ml-debi/yolov8-license-plate-detection/resolve/
 
 The Plates, text and screens toggle enables both text and plate detection. Without the plate model file, the text detector still runs. To test the dedicated plate detector locally, use `python -m pipeline.preview --show-raw --no-demo-box` and hold up a mock plate.
 
+### Screen detector weights
+
+Download the pretrained COCO YOLOv8n model from the repository root:
+
+```bash
+mkdir -p models
+curl -fL 'https://huggingface.co/unity/inference-engine-yolo/resolve/c9f84792783578953ce2fb5db72cd520c390e610/yolov8n.onnx' \
+  -o models/screen_yolov8n.onnx
+```
+
+The Plates, text and screens toggle also runs this detector when the weights are installed. It blurs the bounding box of a TV, laptop, or phone. This can cover parts of the device beyond the display. Test with `python -m pipeline.preview --show-raw --no-demo-box` and show a photo with no readable text on the device.
+
 ## Working agreements
 
 - One branch per person. Only working code merges into `main`, and `main` must always run. Merge through pull requests.
