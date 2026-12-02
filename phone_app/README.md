@@ -10,18 +10,19 @@ It has two tabs: **Stream** (go live on Twitch) and **Recordings** (saved copies
 
 | Source | What happens | Blurred? |
 |---|---|---|
-| **Phone** | The iPhone's camera streams straight to Twitch, with no laptop. The round ⟲📷 button on the preview flips between the back and front camera, even mid-stream. | ❌ not yet (the detectors still run on the laptop) |
+| **Phone** | The iPhone's camera streams straight to Twitch, with no laptop. The round ⟲📷 button on the preview flips between the back and front camera, even mid-stream. | ✅ **faces and text** (Apple's built-in detectors, on the phone). Screens and location: laptop only. |
 | **Meta glasses** | Placeholder. It needs the Meta Wearables Device Access Toolkit and a pair of glasses. | – |
 | **Laptop webcam** | The phone is a remote control. The laptop running `python -m server.app --lan` turns on its webcam, blurs it, and streams to Twitch with the key in **its** `.env`. The phone shows the blurred result. | ✅ |
 
 Before going live:
-- **Hide** (People · Plates · Text · Location): tap to choose what to blur. With **Laptop webcam** these switch the laptop pipeline's categories on and off (`faces`, `text_plates`, `location`). With **Phone** they're saved for when blurring runs on the phone. The detectors themselves are teammates' work.
+- **Hide** (People · Plates · Text · Location): tap to choose what to blur. With **Laptop webcam** these switch the laptop pipeline's categories on and off (`faces`, `text_plates`, `location`). With **Phone**, People turns face blurring on or off and Text/Plates turns text blurring on or off (plates are text to the detector); Screens and Location aren't covered on the phone yet.
 - **Guests (not blurred)** → **Scan**: the preview shows the phone camera with a face guide (also in Laptop webcam mode); point it at the guest and tap Scan.
   - Apple's built-in face finder checks there's exactly one face, and the app crops it.
   - Tick "This person agreed…", then add them as Guest 1, 2… with **no names**.
   - Following the product doc, faces are kept **in memory only** (never saved) and **deleted when a live stream ends**. Long-press a guest to remove them.
   - They aren't used for blurring yet: the faces lead's model will turn each face into numbers and keep only those.
-- **Live on Twitch | Private test**:
+- **Live on Twitch | Private test | Record only** (Record only is Phone source only):
+  - **Record only** is for collecting training data: no Twitch, no blur. It saves the **original** video plus a **session log**; see "Data collection" below.
   - **Live** is the default and goes out on your channel for anyone to watch. The app asks you to confirm first, and reminds you nothing is blurred in Phone mode.
   - **Private test** is Twitch's bandwidth test: Twitch receives the stream but nobody can watch it.
 
@@ -33,10 +34,40 @@ The stream goes to `rtmps://live.twitch.tv:443/app`. That's encrypted, so the ke
 
 If anything fails, the reason is written under the preview.
 
+## Blurring on the phone
+
+`PhoneBlur.swift` is the phone's version of `pipeline/pipeline.py`:
+- **Detect:** Apple's built-in Vision detectors find **faces** (People) and **text regions** (Text / Plates) in every frame.
+- **Blur:** those boxes get the same mosaic-plus-soft-blur look as the laptop.
+- **Fail closed:** if detection errors or takes over **150 ms**, the whole frame is blurred.
+- Only the blurred frames go to Twitch and the blurred copy.
+- The preview's **👁 Viewers see** button shows the blurred output; tap it to switch to the plain camera.
+
+**Measured on an iPhone 18 Pro:** 7–11 ms per frame typical, 12–20 ms at the slow end, at 28–30 fps, with 0 frames needing the fail-closed blur. A picture with "MAIN ST" and "ABC 1234" had both lines found and blurred, in 4 ms.
+
+This is a stand-in: the team's own detectors (`detectors/*.py`) run on the laptop. Converted to Apple's model format (Core ML), they can replace Vision here. Guests aren't unblurred on the phone yet; that needs the faces model.
+
+## Data collection (Record only)
+
+For training data. Choose **Record only** → **Start recording**, then fill in the **session log**:
+- place, who's wearing or holding the camera, who appears, and notes,
+- and confirm that **everyone who appears is a teammate who agreed** (recording can't start without it).
+
+Each session is one folder, in the layout `data/README.md` asks for:
+
+```
+2026-12-02_18-40-03_mckeldin-library/
+  clip.mp4        original video: 720×1280, 30 fps, H.264 (same as the stream, unblurred)
+  session.json    session_id, date, start/end time, duration, place, wearer, people_in_clip,
+                  consent_confirmed, notes, device, camera (back / front / both), resolution, fps, codec, app
+```
+
+**Recordings › Data collection › ↑** exports the folder as a .zip. AirDrop it to the laptop, unzip it into `data/raw/`, or upload it to the team Drive. `eval/make_splits.py` can group by `session_id`, `date` and `place`. Sessions are deleted from the phone after 14 days, so export them.
+
 ## Recordings tab (for editors)
 
 With **Save a copy** on:
-- **Phone streams** are saved on the phone as MP4 (H.264). The phone writes the same compressed video it sends to Twitch, so it costs almost no extra battery. Phone streams aren't blurred yet, so this is the original video; a blurred copy comes once blurring runs on the phone.
+- **Phone streams** are saved on the phone as two MP4s (H.264): **blurred** (exactly what Twitch got) and **original** (for re-editing).
   - Tap ↓ to save to Photos or Files, AirDrop to a computer, or open in an editing app. Swipe left to delete.
   - The files also show up in the Files app under On My iPhone › GlassGuard.
   - They're kept out of iCloud backups.
@@ -61,6 +92,8 @@ With **Save a copy** on:
 |---|---|
 | `GlassGuardApp.swift` | Starts the app with its two tabs, and runs the 14-day clean-up on every launch. |
 | `StreamView.swift` | The Stream tab (source picker, preview with flip button, Live / Private test, Go live with confirmation) and the ⚙︎ settings sheet. |
+| `PhoneBlur.swift` | Blurring on the phone: Vision faces + text, mosaic blur, fail-closed (150 ms budget). |
+| `DataSessions.swift` | Record only: session folders, `session.json`, the session log form, .zip export. |
 | `HideAndGuests.swift` | The Hide buttons and the guest face scan, with guests kept in memory only. |
 | `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Skips frames (instead of queueing them) on a slow network. |
 | `FrameSources.swift` | The phone camera, back or front. `flip()` swaps cameras mid-stream and keeps portrait 720×1280, not mirrored. |
@@ -111,5 +144,7 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-direct-selftest rtmp://<mac>:1935/live selftest` | Phone camera → a test receiver on the Mac, e.g. `ffmpeg -listen 1 -i rtmp://[::]:1935/live/selftest -f null -` |
 | `-glassguard-twitch-test` | Phone camera → Twitch in Test mode, with the key saved on the phone |
 | `-glassguard-laptop-test` | The laptop's moving **test picture** (not its camera) → Twitch in Test mode |
+| `-glassguard-blur-selftest` | Runs the phone blur on a picture with known text and logs what it found |
+| `-glassguard-record-only` | Record only with a test session log (use with `-glassguard-stop-after <s>`) |
 | `-glassguard-scan-check` | Opens and closes the guest scan, and logs whether the camera view stays connected |
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |

@@ -27,10 +27,11 @@ enum RecordingFiles {
         return url
     }
 
-    static func newFile(kind: String = "original") -> URL {
+    /// e.g. "GlassGuard 2026-12-03 14.02.10 blurred.mp4" (a pair shares the same date).
+    static func newFile(kind: String = "original", date: Date = Date()) -> URL {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return folder.appendingPathComponent("GlassGuard \(f.string(from: Date())) \(kind).mp4")
+        return folder.appendingPathComponent("GlassGuard \(f.string(from: date)) \(kind).mp4")
     }
 
     /// Delete recordings older than 14 days. Returns how many were deleted.
@@ -133,9 +134,11 @@ struct Recording: Identifiable {
 @MainActor
 final class RecordingsStore: ObservableObject {
     @Published private(set) var items: [Recording] = []
+    @Published private(set) var sessions: [DataSessionItem] = []
 
     func refresh() {
         RecordingFiles.deleteOld()
+        sessions = DataSessionItem.all()
         let keys: [URLResourceKey] = [.creationDateKey, .fileSizeKey]
         let files = (try? FileManager.default.contentsOfDirectory(at: RecordingFiles.folder, includingPropertiesForKeys: keys)) ?? []
         items = files.filter { $0.pathExtension == "mp4" }.compactMap { url in
@@ -154,10 +157,16 @@ final class RecordingsStore: ObservableObject {
         try? FileManager.default.removeItem(at: item.url)
         refresh()
     }
+
+    func delete(_ session: DataSessionItem) {
+        try? FileManager.default.removeItem(at: session.dir)
+        refresh()
+    }
 }
 
 struct RecordingsView: View {
     @EnvironmentObject var store: RecordingsStore
+    @State private var shareURL: URL?
 
     var body: some View {
         NavigationStack {
@@ -182,11 +191,37 @@ struct RecordingsView: View {
                         }
                     }
                 } header: {
-                    Text("On this iPhone")
+                    Text("Stream copies on this iPhone")
                 } footer: {
-                    Text("Original video of your phone streams (phone streams aren't blurred yet). Tap ↓ to save it to "
-                         + "Photos or Files or AirDrop it to an editor. Swipe left to delete. Deleted automatically after "
-                         + "\(RecordingFiles.keepDays) days.")
+                    Text("With \"Save a copy\" on, each phone stream is saved twice: Blurred (what viewers saw) and Original "
+                         + "(for re-editing). Tap ↓ to save to Photos or Files or AirDrop to an editor. Swipe left to delete. "
+                         + "Deleted automatically after \(RecordingFiles.keepDays) days.")
+                }
+                Section {
+                    if store.sessions.isEmpty {
+                        Text("No sessions yet. Choose \"Record only\" in the Stream tab to record training data.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(store.sessions) { session in
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(session.log?.place ?? session.dir.lastPathComponent).font(.headline)
+                                Text(sessionDetails(session)).font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                shareURL = DataSessions.zip(session.dir)   // clip.mp4 + session.json in one .zip
+                            } label: { Image(systemName: "square.and.arrow.up").font(.title3) }
+                            .buttonStyle(.borderless)
+                        }
+                        .swipeActions { Button("Delete", role: .destructive) { store.delete(session) } }
+                    }
+                } header: {
+                    Text("Data collection (Record only)")
+                } footer: {
+                    Text("Each session is clip.mp4 (original video) + session.json (date, place, wearer, who appears, consent). "
+                         + "Tap ↑ to export a .zip and unzip it into data/raw/ on the laptop or the team Drive. "
+                         + "Deleted from the phone after \(RecordingFiles.keepDays) days, so export soon.")
                 }
                 Section {
                     Text("Laptop webcam streams are saved on the laptop, both blurred and original. Download them from "
@@ -199,12 +234,30 @@ struct RecordingsView: View {
             .navigationTitle("Recordings")
             .onAppear { store.refresh() }
             .refreshable { store.refresh() }
+            .sheet(item: Binding(get: { shareURL.map(ShareItem.init) }, set: { shareURL = $0?.url })) { item in
+                ShareSheet(items: [item.url])
+            }
         }
     }
 
     private func details(_ item: Recording) -> String {
         let length = item.seconds.map { String(format: "%d:%02d", Int($0) / 60, Int($0) % 60) } ?? "…"
         let size = ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file)
-        return "Original · \(length) · \(size) · deleted in \(item.daysLeft) day\(item.daysLeft == 1 ? "" : "s")"
+        let kind = item.url.lastPathComponent.contains("blurred") ? "Blurred" : "Original"
+        return "\(kind) · \(length) · \(size) · deleted in \(item.daysLeft) day\(item.daysLeft == 1 ? "" : "s")"
     }
+
+    private func sessionDetails(_ s: DataSessionItem) -> String {
+        let length = s.log?.duration_s.map { String(format: "%d:%02d", Int($0) / 60, Int($0) % 60) } ?? "…"
+        let size = ByteCountFormatter.string(fromByteCount: Int64(s.bytes), countStyle: .file)
+        let who = s.log.map { "\($0.wearer)" + ($0.people_in_clip.isEmpty ? "" : " · with \($0.people_in_clip.joined(separator: ", "))") } ?? ""
+        return "\(s.log?.date ?? "") · \(who) · \(length) · \(size) · deleted in \(s.daysLeft) d"
+    }
+}
+
+
+/// Wraps a URL so it can drive a .sheet(item:).
+struct ShareItem: Identifiable {
+    let url: URL
+    var id: URL { url }
 }

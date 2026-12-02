@@ -51,6 +51,8 @@ I also found the browser was showing old copies of the dashboard files after upd
   - **Hide** buttons (People, Plates, Text, Location). In Laptop webcam mode they switch the laptop pipeline's categories.
   - **Guest face scan**: Apple's face finder checks there's one face. The guest must agree. Faces are numbered, never named, kept in memory only, and deleted when the live stream ends. Not used for blurring until the faces model is in.
   - **Live on Twitch** (the default, with a confirmation) or **Private test**.
+- **Blurring on the phone:** Phone mode now blurs faces and text with Apple's built-in detectors (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. On my iPhone it took 7–11 ms per frame at 30 fps. It's a stand-in until our own models are converted to Core ML. Screens and location are laptop only.
+- **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - I first tried a streaming library (HaishinKit), but it pulled in about 400 MB of packages, so I wrote only the part we need.
 
 **How I tested it.** `python -m pipeline.test_pipeline` runs 10 tests. They check the gate with a crashing detector, garbage boxes, a slow detector, broken and missing frames, and a detector that tries to change the frame. They also check that the key never shows up. I also ran the server with the fake phone: about 15 fps, around 5 ms per frame, no fail-closed frames while sending, and a hold frame once it stopped.

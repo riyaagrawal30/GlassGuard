@@ -17,6 +17,7 @@ struct GlassGuardApp: App {
 
     init() {
         RecordingFiles.deleteOld()   // the 14-day clean-up runs every time the app opens
+        DataSessions.deleteOld()
     }
 
     var body: some Scene {
