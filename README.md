@@ -40,6 +40,12 @@ pip install -r requirements.txt
 cp .env.example .env   # then fill in your own values; never commit .env
 ```
 
+### Text detector weights
+
+Download the [English PP-OCRv3 model](https://huggingface.co/opencv/opencv_zoo/blob/main/models/text_detection_ppocr/text_detection_en_ppocrv3_2023may.onnx) into the repository's `models/` folder. Keep the filename `text_detection_en_ppocrv3_2023may.onnx`. OpenCV loads the model on the first frame with text detection enabled. If the weights are unavailable, the pipeline applies its full-frame fallback.
+
+To try the detector locally, run `python -m pipeline.preview --show-raw` and hold up a sign with staged text. Compare the raw and blurred preview windows.
+
 ## Working agreements
 
 - One branch per person. Only working code merges into `main`, and `main` must always run. Merge through pull requests.
