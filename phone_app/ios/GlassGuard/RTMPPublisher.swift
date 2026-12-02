@@ -85,7 +85,11 @@ final class RTMPPublisher {
         var c1 = Data(count: 8)
         c1.append(Data((0..<1528).map { _ in UInt8.random(in: 0...255) }))
         send(Data([3]) + c1)
-        let s = try await read(1 + 1536 + 1536, while: "doing the handshake")
+        // Time limit: a server (or a network in between) that accepts the connection but never
+        // answers would otherwise leave the app waiting forever.
+        let s = try await withTimeout(10, "doing the handshake") {
+            try await self.read(1 + 1536 + 1536, while: "doing the handshake")
+        }
         send(s.subdata(in: 1..<1537))
         log("handshake done (server version \(s[0]))")
 
@@ -334,8 +338,11 @@ final class RTMPPublisher {
     private func withTimeout<T>(_ seconds: Double, _ doing: String, _ work: @escaping () async throws -> T) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { group in
             group.addTask { try await work() }
-            group.addTask {
+            group.addTask { [connection] in
                 try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                // A network read can't be interrupted, so close the connection: that ends the
+                // stuck read with an error and lets this function return the timeout right away.
+                connection.cancel()
                 throw RTMPError.timeout(doing)
             }
             defer { group.cancelAll() }

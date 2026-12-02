@@ -4,6 +4,8 @@ Owner: Streaming and glasses lead (Aryan).
 
 | File | What it does |
 |---|---|
+| `recorder.py` | Saves the stream as **blurred.mp4 + original.mp4** (H.264) when recording is on, and deletes recordings after 14 days. |
+| `test_recorder.py` | Tests: 14-day clean-up, safe download paths, real playable files (`python -m server.test_recorder`). |
 | `app.py` | FastAPI backend. Receives JPEG frames from the phone, runs the pipeline in a background thread, serves the dashboard and phone pages, and starts and stops the stream. |
 | `fake_phone.py` | Pretends to be the phone: sends a moving test image or a recorded clip. Use it when no phone or glasses are around. |
 
@@ -33,6 +35,11 @@ python -m server.fake_phone   # in a second terminal, to feed it test frames
 | `WS /ws/preview` | **previews out**: the viewer sends `next` (or `next raw`), and gets a JSON header (`age_ms`, `status`) followed by the newest blurred JPEG (then the raw one). Only one frame is on its way at a time, so no delay builds up. Used by the dashboard and the iPhone app. |
 | `GET /video/raw.mjpg`, `/video/blurred.mjpg` | old-style endless previews, kept for things like an OBS Media Source on this computer. Not used by the dashboard: on a slow link they fall seconds behind. |
 | `GET /api/status` | fps, latency p50/p95, fail-closed counts, stream health |
+| `POST /api/source` | `{"camera": "webcam"}` / `"test"` / `"off"`: the laptop's own camera (or a moving test picture) feeds the pipeline. The iPhone app's **Laptop webcam** choice uses this. |
+| `POST /api/recording` | `{"enabled": true}`: save the stream (blurred + original). Off by default. |
+| `GET /api/recordings` | saved recordings, with sizes and days left. **Only from this computer.** |
+| `GET /recordings/<id>/blurred.mp4`, `/original.mp4` | download. **Only from this computer.** |
+| `DELETE /api/recordings/<id>` | delete one recording. **Only from this computer.** |
 | `POST /api/settings` | `{"enabled": {"faces": true, ...}, "blur_strength": 1-10}` |
 | `POST /api/stream/start`, `/api/stream/stop` | `{"test_mode": true}` = Twitch bandwidth test |
 
@@ -43,6 +50,15 @@ python -m server.fake_phone   # in a second terminal, to feed it test frames
 - Every response says `Cache-Control: no-cache`, so a browser never keeps running an old version of the dashboard after an update.
 
 Measured on one laptop with test frames: about 40 ms from a frame arriving to the dashboard showing it. On a simulated slow Wi-Fi link (2 MB/s), about 200 ms and steady; the old MJPEG previews fell 1–2 seconds behind on the same link. To measure it yourself, watch "Preview delay" on the dashboard, or "ms behind" in the iPhone app.
+
+## Recordings (for editors)
+
+Off by default. When it's turned on (dashboard → Recordings, or the iPhone app's "Save a copy" with Laptop webcam):
+- **What's saved:** every frame that goes through the pipeline is saved twice, as `blurred.mp4` (what viewers saw) and `original.mp4` (for re-editing). Both are H.264 at a steady 30 fps, so they play at real speed. YouTube and editors accept them.
+- **Where:** `~/.glassguard/recordings/<date_time>/`, outside the repo so a video can never be committed. Change it with `GLASSGUARD_RECORDINGS`.
+- **Deleted after 14 days:** checked when the server starts and every hour.
+- **Downloads only work on the laptop itself.** Other devices on the Wi-Fi get "403", because the original is unblurred video.
+- Needs ffmpeg (`brew install ffmpeg`).
 
 ## Privacy notes
 

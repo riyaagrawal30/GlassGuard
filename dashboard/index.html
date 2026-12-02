@@ -20,6 +20,10 @@
 <body>
   <header class="topbar">
     <h1>GlassGuard</h1>
+    <nav class="tabs">
+      <button class="tab active" data-tab="live">Live</button>
+      <button class="tab" data-tab="recordings">Recordings</button>
+    </nav>
     <div class="pills">
       <span class="pill" id="pill-input">Camera: –</span>
       <span class="pill" id="pill-fps">– fps</span>
@@ -27,10 +31,11 @@
       <span class="pill" id="pill-delay" title="How old the blurred frame is when it reaches this screen">Preview delay –</span>
       <span class="pill" id="pill-failclosed">Fail-closed: 0</span>
       <span class="pill" id="pill-stream">Stream: idle</span>
+      <span class="pill" id="pill-rec">Not recording</span>
     </div>
   </header>
 
-  <main>
+  <main id="tab-live">
     <section class="videos">
       <figure>
         <figcaption>Raw <small>(only you see this)</small></figcaption>
@@ -100,6 +105,26 @@
           <dt>Fail-closed by reason</dt><dd id="p-reasons">–</dd>
         </dl>
       </div>
+    </section>
+  </main>
+
+  <main id="tab-recordings" hidden>
+    <section class="panel">
+      <h2>Recordings for editors</h2>
+      <p class="note">When this is on, every stream is also saved on this computer as two video files:
+        <b>blurred</b> (what viewers saw) and <b>original</b> (the camera, for re-editing). They are H.264 MP4s, which
+        YouTube and video editors accept, and they are <b>deleted automatically after <span id="keep-days">14</span> days</b>.
+        Recording is off by default.</p>
+      <label class="toggle"><input type="checkbox" id="rec-toggle"> Save recordings (blurred + original)</label>
+      <p class="hint" id="rec-remote" hidden>Recordings can only be downloaded on the laptop running GlassGuard,
+        because they include the unblurred original. Open the dashboard there.</p>
+    </section>
+    <section class="panel">
+      <h2>Saved</h2>
+      <table class="rec-table">
+        <thead><tr><th>Started</th><th>Blurred</th><th>Original</th><th>Deleted in</th><th></th></tr></thead>
+        <tbody id="rec-list"><tr><td colspan="5" class="note">Nothing saved yet.</td></tr></tbody>
+      </table>
     </section>
   </main>
 

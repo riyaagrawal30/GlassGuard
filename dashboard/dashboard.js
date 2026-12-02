@@ -95,3 +95,60 @@ $("stop").addEventListener("click", async () => { await api("/api/stream/stop", 
 
 refresh();
 setInterval(refresh, 500);
+
+// ---- Tabs: Live / Recordings ----
+for (const tab of document.querySelectorAll(".tab")) {
+  tab.addEventListener("click", () => {
+    for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t === tab);
+    $("tab-live").hidden = tab.dataset.tab !== "live";
+    $("tab-recordings").hidden = tab.dataset.tab !== "recordings";
+    if (tab.dataset.tab === "recordings") loadRecordings();
+  });
+}
+
+// ---- Recordings (opt-in; blurred + original; deleted after 14 days) ----
+function fmtSize(bytes) {
+  if (bytes == null) return "–";
+  return bytes > 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(0.1, bytes / 1e6).toFixed(1)} MB`;
+}
+
+async function loadRecordings() {
+  let d;
+  try { d = await api("/api/recordings"); } catch { return; }
+  $("keep-days").textContent = d.keep_days;
+  $("rec-toggle").checked = d.recording.enabled;
+  $("rec-remote").hidden = d.local;
+  const rows = d.recordings.map((r) => {
+    const link = (kind) => r.files[kind] != null
+      ? `<a href="/recordings/${r.id}/${kind}.mp4" download>Download</a> <small>${fmtSize(r.files[kind])}</small>` : "–";
+    const live = d.recording.enabled && r === d.recordings[0];
+    return `<tr><td>${new Date(r.started).toLocaleString()}${live ? " <small>(recording now)</small>" : ""}</td>
+      <td>${link("blurred")}</td><td>${link("original")}</td><td>${r.days_left} days</td>
+      <td>${live ? "" : `<button data-del="${r.id}">Delete</button>`}</td></tr>`;
+  });
+  $("rec-list").innerHTML = rows.length ? rows.join("")
+    : `<tr><td colspan="5" class="note">${d.local ? "Nothing saved yet." : "Open this page on the laptop to see recordings."}</td></tr>`;
+  for (const b of document.querySelectorAll("[data-del]")) {
+    b.addEventListener("click", async () => {
+      if (!confirm("Delete both videos of this recording? This can't be undone.")) return;
+      await fetch(`/api/recordings/${b.dataset.del}`, { method: "DELETE" });
+      loadRecordings();
+    });
+  }
+}
+
+$("rec-toggle").addEventListener("change", async (e) => {
+  const r = await api("/api/recording", { enabled: e.target.checked });
+  if (r.error) { alert(r.error); e.target.checked = false; }
+  loadRecordings();
+});
+
+// Show recording state in the top bar (also when the phone app turned it on).
+setInterval(async () => {
+  try {
+    const s = await api("/api/status");
+    const r = s.recording;
+    setPill("pill-rec", r.enabled ? `● Recording ${Math.floor(r.seconds / 60)}:${String(r.seconds % 60).padStart(2, "0")}` : "Not recording",
+            r.enabled ? "rec" : "");
+  } catch {}
+}, 1000);

@@ -17,6 +17,8 @@ Plain HTML, CSS and JavaScript, with no build step. The server in `server/app.py
 
 **Why "keep the page in front".** Browsers slow a background tab down to about one timer tick per second. A camera page sitting in a background tab therefore sends about 1 frame per second, which looks like huge lag. Use the dashboard's own camera button on a laptop, or the iPhone app on a phone.
 
+**Recordings tab.** It turns saving on and off, lists saved recordings, and has Download (blurred / original) and Delete for each. Recordings are deleted after 14 days. The list and downloads only work when the dashboard is open on the laptop itself.
+
 **After updating the code,** if the dashboard looks old, press Cmd+Shift+R once. The server now tells browsers to always check for newer files, so after that one refresh it updates by itself.
 
 Not built yet: **tap-to-unblur.** It needs track IDs from `detectors/faces.py` (the faces and tracking lead's work).

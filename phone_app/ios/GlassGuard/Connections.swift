@@ -1,8 +1,5 @@
-// The two connections the app keeps to the server. Owner: Aryan.
+// The phone app's connection to the GlassGuard server on the laptop. Owner: Aryan.
 //
-// FrameSender:     sends camera frames to /ws/ingest, one JPEG per message. The server
-//                  answers "ok" for each frame; at most 2 frames are ever unanswered, so
-//                  frames never pile up on a slow network (fresh frames are sent instead).
 // PreviewReceiver: asks /ws/preview for "next" and gets the newest BLURRED frame back,
 //                  so the phone can show exactly what viewers will see.
 // ServerTrust:     accepts the server's self-made HTTPS certificate only if it matches the
@@ -124,58 +121,6 @@ class SocketClient: NSObject, URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         ServerTrust.handle(challenge, expected: fingerprint, completionHandler)
-    }
-}
-
-final class FrameSender: SocketClient {
-    var onSent: (() -> Void)?
-
-    private let lock = NSLock()
-    private var isOpen = false
-    private var inFlight = 0
-    private let maxInFlight = 2
-
-    /// True when a new frame may be sent right now. Checked BEFORE encoding, to save battery.
-    var canSend: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return isOpen && inFlight < maxInFlight
-    }
-
-    func send(_ jpeg: Data) {
-        guard let task else { return }
-        lock.lock(); inFlight += 1; lock.unlock()
-        task.send(.data(jpeg)) { [weak self] error in
-            guard let self else { return }
-            if error != nil {
-                self.lock.lock(); self.inFlight = max(0, self.inFlight - 1); self.lock.unlock()
-            } else {
-                self.onSent?()
-            }
-        }
-    }
-
-    override func didStart(_ task: URLSessionWebSocketTask) { listen(task) }
-
-    override func didOpen() {
-        lock.lock(); isOpen = true; inFlight = 0; lock.unlock()
-        onState?("Sending to GlassGuard", true)
-    }
-
-    override func didClose() {
-        lock.lock(); isOpen = false; inFlight = 0; lock.unlock()
-    }
-
-    private func listen(_ task: URLSessionWebSocketTask) {
-        task.receive { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success:   // the server's "ok": one frame less on its way
-                self.lock.lock(); self.inFlight = max(0, self.inFlight - 1); self.lock.unlock()
-                self.listen(task)
-            case .failure(let error):
-                self.dropped(task, error: error)
-            }
-        }
     }
 }
 

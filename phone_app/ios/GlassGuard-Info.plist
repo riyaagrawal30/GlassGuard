@@ -11,5 +11,11 @@
 	<array>
 		<string>_glassguard._tcp</string>
 	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Lets you save a recording of your stream to Photos so you can edit it.</string>
 </dict>
 </plist>

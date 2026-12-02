@@ -15,6 +15,7 @@ final class H264Encoder {
         let timestampMs: UInt32      // milliseconds since the stream started
         let sps: Data?               // decoder setup, only on keyframes
         let pps: Data?
+        let sample: CMSampleBuffer   // the same frame as Apple's type, for saving to a file
     }
 
     var onFrame: ((Frame) -> Void)?
@@ -88,7 +89,7 @@ final class H264Encoder {
             sps = parameterSet(format, index: 0)
             pps = parameterSet(format, index: 1)
         }
-        onFrame?(Frame(data: data, isKeyframe: isKey, timestampMs: timestampMs, sps: sps, pps: pps))
+        onFrame?(Frame(data: data, isKeyframe: isKey, timestampMs: timestampMs, sps: sps, pps: pps, sample: sample))
     }
 
     private func parameterSet(_ format: CMFormatDescription, index: Int) -> Data? {
