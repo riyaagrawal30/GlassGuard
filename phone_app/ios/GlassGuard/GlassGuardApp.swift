@@ -11,6 +11,8 @@ struct GlassGuardApp: App {
     @StateObject private var direct = DirectStreamer()
     @StateObject private var laptop = LaptopController()
     @StateObject private var recordings = RecordingsStore()
+    @StateObject private var hide = HideSettings()
+    @StateObject private var guests = GuestsStore()   // guest faces: memory only, gone when the app closes
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -28,6 +30,8 @@ struct GlassGuardApp: App {
             .environmentObject(direct)
             .environmentObject(laptop)
             .environmentObject(recordings)
+            .environmentObject(hide)
+            .environmentObject(guests)
             .preferredColorScheme(.dark)
             .onAppear { direct.onRecordingSaved = { recordings.refresh() } }
         }
