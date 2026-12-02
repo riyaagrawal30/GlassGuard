@@ -33,6 +33,7 @@ struct StreamView: View {
     /// controls replace the usual ones. (One camera view only: see GuestScanPanel.)
     @State private var scanning = false
     @State private var confirmLive = false
+    @State private var askSessionLog = false   // Record only: session log before recording
 
     private var busy: Bool { direct.state.isBusy || laptop.state.isBusy }
     private var state: DirectState { source == .laptop ? laptop.state : (source == .glasses ? .idle : direct.state) }
@@ -55,11 +56,13 @@ struct StreamView: View {
                 GuestScanPanel { endScan() }
             } else {
                 if source != .glasses {
-                    HideChips { if source == .laptop { Task { await laptop.applyHide(hide.laptopCategories) } } }
+                    HideChips {
+                        direct.setHide(hide.hidden)
+                        if source == .laptop { Task { await laptop.applyHide(hide.laptopCategories) } }
+                    }
                     GuestsRow(canScan: !busy) { beginScan() }
-                    Picker("Twitch", selection: $direct.testMode) {
-                        Text("Live on Twitch").tag(false)
-                        Text("Private test").tag(true)
+                    Picker("Output", selection: $direct.mode) {
+                        ForEach(OutputMode.allCases.filter { source == .phone || $0 != .recordOnly }) { Text($0.label).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     .disabled(busy)
@@ -79,12 +82,19 @@ struct StreamView: View {
         .onAppear { switchTo(source); runDeveloperTestIfAsked() }
         .onChange(of: source) { _, new in switchTo(new) }
         .sheet(isPresented: $showSettings) { StreamSettingsSheet(source: source) }
+        .sheet(isPresented: $askSessionLog) {
+            SessionLogSheet { place, wearer, people, notes in
+                Task { await direct.startRecordOnly(place: place, wearer: wearer, people: people, notes: notes) }
+            }
+        }
+        .onChange(of: source) { _, new in if new == .laptop && direct.mode == .recordOnly { direct.mode = .live } }
+        .onAppear { direct.setHide(hide.hidden) }
         .alert("Go live on Twitch?", isPresented: $confirmLive) {
             Button("Go live") { Task { await startStream() } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(source == .phone
-                 ? "Anyone can watch your channel. Nothing is blurred when streaming from the phone yet."
+                 ? "Anyone can watch your channel. The phone blurs faces and text (screens and location aren't covered on the phone yet)."
                  : "Anyone can watch your channel. The laptop blurs what you chose to hide.")
         }
     }
@@ -95,8 +105,10 @@ struct StreamView: View {
         HStack {
             Text("GlassGuard").font(.title2.bold())
             Spacer()
-            if state == .live && !direct.testMode {
+            if state == .live && direct.mode == .live {
                 Pill(text: "● LIVE", color: .red)
+            } else if state == .live && direct.mode == .recordOnly {
+                Pill(text: "● REC", color: .red)
             } else {
                 Pill(text: state == .live ? "Private test" : state.label, color: state.color)
             }
@@ -119,7 +131,10 @@ struct StreamView: View {
 
     private var phonePreview: some View {
             ZStack(alignment: .topTrailing) {
-                if direct.cameraReady {
+                if direct.cameraReady && direct.showViewers && !scanning, let blurred = direct.viewerImage {
+                    Image(uiImage: blurred).resizable().scaledToFit()   // exactly what viewers get
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if direct.cameraReady {
                     CameraPreview(session: direct.camera.session)
                 } else {
                     Text("Waiting for camera access…").foregroundStyle(.secondary)
@@ -136,6 +151,17 @@ struct StreamView: View {
                 .padding(10)
                 .accessibilityLabel(direct.usingFrontCamera ? "Switch to back camera" : "Switch to front camera")
             }
+            .overlay(alignment: .topLeading) {
+                if !scanning {   // switch the preview between "what viewers see" (blurred) and the plain camera
+                    Button { direct.showViewers.toggle() } label: {
+                        Label(direct.showViewers ? "Viewers see" : "Camera", systemImage: direct.showViewers ? "eye.fill" : "camera.fill")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(Capsule().fill(Color.black.opacity(0.55)))
+                    }
+                    .padding(10)
+                }
+            }
             .overlay {
                 if scanning {   // face guide
                     Circle().strokeBorder(Color.white.opacity(0.75), style: StrokeStyle(lineWidth: 3, dash: [10]))
@@ -143,8 +169,11 @@ struct StreamView: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                Text(scanning ? "Scanning a guest" : "Not blurred in Phone mode yet").font(.caption2.weight(.semibold))
-                    .foregroundStyle(scanning ? .white : .orange)
+                Text(scanning ? "Scanning a guest"
+                     : direct.mode == .recordOnly ? "Record only saves the ORIGINAL (training data)"
+                     : direct.blurInfo.isEmpty ? "Starting…" : direct.blurInfo)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(scanning ? .white : direct.mode == .recordOnly ? .orange : .green)
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Capsule().fill(Color.black.opacity(0.6))).padding(8)
             }
@@ -198,31 +227,44 @@ struct StreamView: View {
         Button {
             if busy {
                 Task { await stopStream() }
+            } else if source == .phone && direct.mode == .recordOnly {
+                askSessionLog = true  // session log first, then record
             } else if source == .phone && !direct.keySet {
                 showSettings = true   // no key yet: ask for it first
-            } else if !direct.testMode {
+            } else if direct.mode == .live {
                 confirmLive = true    // going public: confirm first
             } else {
                 Task { await startStream() }
             }
         } label: {
-            Text(source == .glasses ? "Not available yet"
-                 : busy ? (direct.testMode ? "Stop test" : "End stream")
-                 : (direct.testMode ? "Start private test" : "Go live on Twitch"))
+            Text(buttonLabel)
                 .font(.headline)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 14)
                 .background(busy ? Color.red.opacity(0.85)
-                            : direct.testMode ? Color(red: 0.31, green: 0.82, blue: 0.77) : Color(red: 0.57, green: 0.27, blue: 1.0))
-                .foregroundStyle(busy || !direct.testMode ? .white : .black)
+                            : direct.mode == .live ? Color(red: 0.57, green: 0.27, blue: 1.0)
+                            : Color(red: 0.31, green: 0.82, blue: 0.77))
+                .foregroundStyle(busy || direct.mode == .live ? .white : .black)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
         }
         .disabled(source == .glasses)
         .opacity(source == .glasses ? 0.4 : 1)
     }
 
+    private var buttonLabel: String {
+        if source == .glasses { return "Not available yet" }
+        switch (direct.mode, busy) {
+        case (.live, false): return "Go live on Twitch"
+        case (.live, true): return "End stream"
+        case (.test, false): return "Start private test"
+        case (.test, true): return "Stop test"
+        case (.recordOnly, false): return "Start recording"
+        case (.recordOnly, true): return "Stop recording"
+        }
+    }
+
     private func startStream() async {
-        print("[GlassGuard] stream: starting \(direct.testMode ? "PRIVATE TEST" : "LIVE") from \(source.rawValue), "
+        print("[GlassGuard] stream: starting \(direct.mode.label) from \(source.rawValue), "
               + "hide \(hide.hidden.map(\.rawValue).sorted()), \(guests.guests.count) guest(s)")
         switch source {
         case .phone: await direct.start()
@@ -232,7 +274,7 @@ struct StreamView: View {
     }
 
     private func stopStream() async {
-        let wasLive = !direct.testMode
+        let wasLive = direct.mode == .live
         switch source {
         case .phone: await direct.stop()
         case .laptop: await laptop.stop()
@@ -289,11 +331,17 @@ struct StreamView: View {
             source = .phone
             let url = value("-glassguard-twitch-test").flatMap { $0.hasPrefix("rtmp") ? $0 : nil } ?? twitchIngestURL
             run = { await direct.attachCamera(); await direct.runTwitchTest(url: url) }
+        } else if args.contains("-glassguard-record-only") {
+            source = .phone
+            run = { await direct.attachCamera(); await direct.runRecordOnlyTest() }
+        } else if args.contains("-glassguard-blur-selftest") {
+            source = .phone
+            run = { direct.runBlurSelfTest() }
         } else if args.contains("-glassguard-laptop-test") {
             source = .laptop
             laptop.useTestCamera = true
             run = {
-                direct.testMode = true   // developer tests never go public
+                direct.mode = .test   // developer tests never go public
                 for _ in 0..<40 where laptop.server?.reachable != true { try? await Task.sleep(nanoseconds: 500_000_000) }
                 print("[GlassGuard] laptop test: laptop \(laptop.server?.name ?? "NOT FOUND"), reachable \(laptop.server?.reachable ?? false)")
                 await laptop.start(testMode: true, saveCopy: record, hide: hide.laptopCategories)
