@@ -1,9 +1,10 @@
 // "What to hide" and "Guests (not blurred)": set up before going live. Owner: Aryan.
 //
-// Hide: the streamer picks which kinds of private things to blur: people, license plates,
-//   text & screens, location details. With the Laptop webcam source these are sent to the
-//   laptop's pipeline (its category switches). With the Phone source they're saved for when
-//   blurring runs on the phone. The detectors themselves are teammates' work.
+// Hide: two buttons. People blurs faces (except guests). Text blurs only the text that gives a
+//   location or identity away: license plates, street signs and building names
+//   (SensitiveText.swift); other text (shirts, menus, screens) stays clear. With the Phone source
+//   the phone does this itself; with Laptop webcam they switch the laptop pipeline's categories,
+//   whose detectors are teammates' work.
 //
 // Guests: before the stream, a guest who agrees to appear unblurred gets their face scanned.
 //   Following the product doc's privacy rules:
@@ -24,25 +25,20 @@ import Vision
 
 enum HideCategory: String, CaseIterable, Identifiable {
     case people = "People"
-    case plates = "License plates"
-    case text = "Text & screens"
-    case location = "Location"
+    case text = "Text"
     var id: String { rawValue }
-    /// Short button label so all four fit on one row.
-    var short: String {
+    var short: String { rawValue }
+    /// What the button covers (shown under it and read by VoiceOver).
+    var detail: String {
         switch self {
-        case .people: return "People"
-        case .plates: return "Plates"
-        case .text: return "Text"
-        case .location: return "Location"
+        case .people: return "Faces, except guests"
+        case .text: return "Plates, street signs, building names"
         }
     }
     var icon: String {
         switch self {
         case .people: return "person.2.fill"
-        case .plates: return "car.fill"
         case .text: return "textformat"
-        case .location: return "mappin.and.ellipse"
         }
     }
 }
@@ -52,8 +48,13 @@ final class HideSettings: ObservableObject {
     @Published private(set) var hidden: Set<HideCategory>
 
     init() {
+        // Older versions had four buttons (People, License plates, Text & screens, Location):
+        // any of the last three being on now means Text is on.
         let saved = UserDefaults.standard.stringArray(forKey: "hideCategories")
-        hidden = Set((saved ?? HideCategory.allCases.map(\.rawValue)).compactMap(HideCategory.init(rawValue:)))
+        hidden = Set((saved ?? HideCategory.allCases.map(\.rawValue)).compactMap { name -> HideCategory? in
+            if let c = HideCategory(rawValue: name) { return c }
+            return ["License plates", "Text & screens", "Location"].contains(name) ? .text : nil
+        })
     }
 
     func toggle(_ c: HideCategory) {
@@ -62,11 +63,11 @@ final class HideSettings: ObservableObject {
     }
 
     /// The laptop pipeline's category switches (see pipeline/pipeline.py DETECTORS).
-    /// Plates and text are one detector there (detectors/text_plates.py).
+    /// Text is the laptop's text, plate and screen detectors (teammates' detectors/*.py).
     var laptopCategories: [String: Bool] {
         ["faces": hidden.contains(.people),
-         "text_plates": hidden.contains(.plates) || hidden.contains(.text),
-         "location": hidden.contains(.location)]
+         "text_plates": hidden.contains(.text),
+         "location": false]
     }
 }
 
@@ -118,11 +119,12 @@ struct HideChips: View {
                     ForEach(HideCategory.allCases) { c in
                         let on = hide.hidden.contains(c)
                         Button { hide.toggle(c); onChange() } label: {
-                            VStack(spacing: 5) {
-                                Image(systemName: c.icon).font(.subheadline)
-                                Text(c.short).font(.caption.weight(.medium))
+                            VStack(spacing: 3) {
+                                Label(c.short, systemImage: c.icon).font(.subheadline.weight(.semibold))
+                                Text(c.detail).font(.caption2).lineLimit(1).minimumScaleFactor(0.8)
                             }
-                            .frame(width: 94, height: 58)
+                            .padding(.horizontal, 8)
+                            .frame(minWidth: 150, minHeight: 58)
                             .foregroundStyle(on ? GlassGuardPalette.protected : Color.secondary)
                             .background(on ? GlassGuardPalette.protected.opacity(0.12) : GlassGuardPalette.surface,
                                         in: RoundedRectangle(cornerRadius: 10))
@@ -132,7 +134,7 @@ struct HideChips: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(c.rawValue)
+                        .accessibilityLabel("\(c.rawValue): \(c.detail)")
                         .accessibilityValue(on ? "On" : "Off")
                     }
                 }

@@ -48,7 +48,7 @@ I also found the browser was showing old copies of the dashboard files after upd
 - The Twitch key for Phone streams lives in the iPhone's Keychain. The stream goes to `rtmps://…:443` (encrypted, and gets through campus Wi-Fi).
 - **Recordings**: with "Save a copy" on (off by default), phone streams are saved on the phone, and laptop streams are saved on the laptop as blurred + original. Both are deleted after 14 days. Laptop recordings can only be downloaded on the laptop itself, because the original is unblurred.
 - **Before going live:**
-  - **Hide** buttons (People, Plates, Text, Location). In Laptop webcam mode they switch the laptop pipeline's categories.
+  - **Hide** buttons: just two, **People** and **Text**. In Laptop webcam mode, People switches the laptop's face detector and Text switches its plates/text/screens detectors (Riya's, which still blur all text and screens).
   - **Guest face scan**: takes 3 pictures, each with exactly one face. The guest must agree. Faces are numbered, never named, kept in memory only, and deleted when the live stream ends.
   - **Live on Twitch** (the default, with a confirmation) or **Private test**.
 - **Guest recognition (Phone mode):** scanned guests stay clear and everyone else is blurred.
@@ -57,7 +57,11 @@ I also found the browser was showing old copies of the dashboard files after upd
   - **Tested on my iPhone:** I scored 0.92–0.99 and stayed clear. A photo of someone else scored 0.03–0.38 and was blurred in all ~960 frames. It added about 18 ms per frame.
   - **Mid-stream:** guests can also be scanned while streaming from the Phone. The stream keeps going, and the new guest stays blurred until they're added. On my phone the stream stayed at 29 fps with nothing skipped during the scan, and I was unblurred right after.
   - **Limits:** this is the phone's own recognizer, separate from the faces lead's tracker on the laptop. I've only tested one guest and one stranger so far.
-- **Blurring on the phone:** Phone mode blurs faces and text with Apple's built-in detectors (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. On my iPhone it took 7–11 ms per frame at 30 fps. It's a stand-in until our own models are converted to Core ML. Screens and location are laptop only.
+- **Blurring on the phone:** Phone mode blurs faces with Apple's built-in face finder (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. Screens and location are laptop only.
+- **Text filter (Phone mode):** only license plates, street signs and building names are blurred; other text stays clear.
+  - **How:** Apple's text reader reads every line. My rules (`SensitiveText.swift`) decide if it's a plate ("ABC 1234"), a street sign ("MAIN ST", "I-95") or a building name ("McKeldin Library"), and join words the reader split apart. A pretrained **YOLOv8 plate detector** (the laptop's model, converted to Core ML with `phone_app/ios/tools/make_plate_model.py`) also boxes plates by how they look. A slower, careful reader rereads the frame every 0.6 s. Anything read where something is already blurred stays blurred.
+  - **Tested:** the picture self-test is perfect (7 sensitive lines and a drawn plate blurred, 5 ordinary lines clear). Live, with plate photos on my laptop, most plates were blurred in nearly every frame.
+  - **Limits:** street signs and building names aren't tested with the real camera yet. The stream drops to about 20 fps with Text on (30 before). The plate model's licence needs checking (the page says MIT, the file says AGPL-3.0).
 - **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - **Stream delay:** the phone now adds about 16 ms from camera to network (measured in a private Twitch test).
   - **How:** a keyframe every second (Twitch cuts its low-latency stream at keyframes), Apple's low-latency encoder mode, TCP "no delay", a send queue capped at ~0.5 s (it was ~2.4 s), and a bitrate that drops on a slow network instead of letting a delay build.
@@ -67,6 +71,7 @@ I also found the browser was showing old copies of the dashboard files after upd
 **How I tested it.** `python -m pipeline.test_pipeline` runs 10 tests. They check the gate with a crashing detector, garbage boxes, a slow detector, broken and missing frames, and a detector that tries to change the frame. They also check that the key never shows up. I also ran the server with the fake phone: about 15 fps, around 5 ms per frame, no fail-closed frames while sending, and a hold frame once it stopped.
 
 **Not done yet.**
+- Text filter: get back to 30 fps (plate detector on the GPU, careful reader only where text was found). Test street signs, building names and real plates outdoors. Then train a classifier on labeled text boxes from Record-only clips instead of hand-written rules.
 - Tap-to-unblur needs track IDs from the faces detector.
 - Guest recognition on the laptop source (the laptop still blurs every face), and testing the phone's recognizer with more people, lighting and angles.
 - The glasses source in the iPhone app (Meta Wearables Device Access Toolkit).
