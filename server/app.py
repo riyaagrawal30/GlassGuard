@@ -34,6 +34,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -345,8 +346,8 @@ def status():
 
 
 class Settings(BaseModel):
-    enabled: dict[str, bool] | None = None
-    blur_strength: int | None = None
+    enabled: Optional[dict[str, bool]] = None
+    blur_strength: Optional[int] = None
 
 
 @app.post("/api/settings")
