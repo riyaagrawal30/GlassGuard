@@ -4,12 +4,13 @@
 // Stream from:
 //   Phone          the iPhone's camera, straight to Twitch (no laptop). The round button on the
 //                  preview flips between back and front camera, even mid-stream.
-//                  Nothing is blurred yet in this mode.
+//                  Faces and text are blurred on the phone (PhoneBlur.swift).
 //   Meta glasses   placeholder: needs the Meta Wearables Device Access Toolkit and the glasses.
 //   Laptop webcam  the phone is a remote control: the laptop (GlassGuard server) streams its own
 //                  webcam to Twitch, blurred first, using the key in the laptop's .env.
 // Hide:     People / License plates / Text & screens / Location (sent to the laptop's pipeline).
-// Guests:   faces scanned before going live are not blurred (kept in memory only).
+// Guests:   faces scanned before going live are recognized and not blurred (GuestRecognition.swift;
+//           kept in memory only). Everyone else stays blurred.
 // Twitch:   Live (default; asks to confirm) or Private test (Twitch receives it, nobody can watch).
 // The ⚙︎ sheet holds the Twitch stream key and "Save a copy".
 
@@ -95,7 +96,7 @@ struct StreamView: View {
                         direct.setHide(hide.hidden)
                         if source == .laptop { Task { await laptop.applyHide(hide.laptopCategories) } }
                     }
-                    GuestsRow(canScan: !busy) { beginScan() }
+                    GuestsRow(canScan: !busy, phoneSource: source == .phone) { beginScan() }
                     Divider()
                 }
 
@@ -119,12 +120,14 @@ struct StreamView: View {
             }
         }
         .onAppear { direct.setHide(hide.hidden) }
+        // The new list as it arrives (`guests.guests` itself still holds the old one at this moment).
+        .onReceive(guests.$guests) { list in direct.setGuests(list.map { GuestPrint(number: $0.number, prints: $0.prints) }) }
         .alert("Go live on Twitch?", isPresented: $confirmLive) {
             Button("Go live") { Task { await startStream() } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(source == .phone
-                 ? "Anyone can watch your channel. The phone blurs faces and text (screens and location aren't covered on the phone yet)."
+                 ? "Anyone can watch your channel. The phone blurs faces (except recognized guests) and text. Screens and location aren't covered on the phone yet."
                  : "Anyone can watch your channel. The laptop blurs what you chose to hide.")
         }
     }
@@ -379,6 +382,8 @@ struct StreamView: View {
     //   -glassguard-direct-selftest <rtmp url> <name>   phone camera -> a test receiver on the Mac
     //   -glassguard-twitch-test [url]                   phone camera -> Twitch, PRIVATE test, saved key
     //   -glassguard-laptop-test                         laptop's moving TEST picture -> Twitch, private test
+    //   -glassguard-faceid-check [s]                    scan whoever faces the front camera as a guest, then
+    //                                                   log for s seconds how often they're recognized
     //   -glassguard-record   -glassguard-flip-after <s>   -glassguard-stop-after <s>
 
     private func runDeveloperTestIfAsked() {
@@ -418,6 +423,10 @@ struct StreamView: View {
         } else if args.contains("-glassguard-front-check") {
             source = .phone
             run = { await direct.attachCamera(); direct.camera.runFrontCameraCheck() }
+        } else if args.contains("-glassguard-faceid-check") {
+            source = .phone
+            let seconds = value("-glassguard-faceid-check").flatMap(Double.init) ?? 40
+            run = { await direct.attachCamera(); await runFaceIDCheck(seconds: seconds) }
         } else if args.contains("-glassguard-blur-selftest") {
             source = .phone
             run = { direct.runBlurSelfTest() }
@@ -446,6 +455,52 @@ struct StreamView: View {
                 await toggleStream()
             }
         }
+    }
+}
+
+extension StreamView {
+    /// Developer check for guest recognition. Uses the front camera: scans the first face it sees
+    /// as Guest 1 (the same steps as the Scan button), then watches the "What viewers see" frames
+    /// and logs how often that face is left clear and how close each face was. Nothing is saved;
+    /// the guest is deleted at the end.
+    func runFaceIDCheck(seconds: Double) async {
+        if !direct.usingFrontCamera { direct.flipCamera(); try? await Task.sleep(nanoseconds: 1_500_000_000) }
+        direct.showViewers = true   // frames go through the blur
+        var added = false
+        for _ in 0..<30 {
+            switch await GuestScan.capture(camera: direct.camera) {
+            case let .success(face, prints):
+                guests.add(face, prints: prints); added = true
+            case let .failure(problem):
+                print("[GlassGuard] faceid check: scan: \(problem)")
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            if added { break }
+        }
+        guard added else { print("[GlassGuard] faceid check: no guest scanned, stopping"); return }
+        direct.sink.blur.logMatches = true
+        direct.sink.blur.resetStats()
+        _ = direct.sink.blur.takeChecked()
+        var elapsed = 0.0
+        while elapsed < seconds {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            elapsed += 2
+            let s = direct.sink.blur.stats()
+            // Every checked face's similarity to Guest 1, split into shown (left clear) and blurred.
+            let checked = direct.sink.blur.takeChecked()
+            func spread(_ list: [Float]) -> String {
+                let s = list.sorted()
+                return s.isEmpty ? "none" : String(format: "%d (similarity %.2f-%.2f, median %.2f)", s.count, s.first!, s.last!, s[s.count / 2])
+            }
+            let spread = "shown " + spread(checked.filter(\.shown).map(\.score))
+                + " · blurred " + spread(checked.filter { !$0.shown }.map(\.score))
+            print("[GlassGuard] faceid check \(Int(elapsed))s: \(s.frames) frames, face in \(s.withFaces), "
+                  + "guest shown in \(s.withGuests), fully blurred \(s.failClosed), blur p50 \(Int(s.p50)) ms p95 \(Int(s.p95)) ms | \(spread)")
+            direct.sink.blur.resetStats()
+        }
+        direct.sink.blur.logMatches = false
+        guests.clear()
+        print("[GlassGuard] faceid check: done (threshold \(FaceRecognizer.threshold))")
     }
 }
 

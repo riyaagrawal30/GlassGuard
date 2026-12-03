@@ -42,16 +42,21 @@ I also found the browser was showing old copies of the dashboard files after upd
 
 **The iPhone app (`phone_app/ios/`).** A native Swift app with two tabs.
 - **Stream** has a "Stream from" picker:
-  - **Phone**: the camera streams straight to Twitch, with no laptop. The iPhone's hardware encoder makes H.264, and a small RTMPS client I wrote sends it. A flip button on the preview switches back and front camera mid-stream. Nothing is blurred in this mode yet.
+  - **Phone**: the camera streams straight to Twitch, with no laptop. The iPhone's hardware encoder makes H.264, and a small RTMPS client I wrote sends it. A flip button on the preview switches back and front camera mid-stream. Faces and text are blurred on the phone (below).
   - **Meta glasses**: a placeholder until we have the toolkit and the glasses.
   - **Laptop webcam**: the phone finds my laptop with Bonjour and remote-controls it. The laptop turns on its webcam, blurs it, and streams to Twitch with the key in its `.env`.
 - The Twitch key for Phone streams lives in the iPhone's Keychain. The stream goes to `rtmps://…:443` (encrypted, and gets through campus Wi-Fi).
 - **Recordings**: with "Save a copy" on (off by default), phone streams are saved on the phone, and laptop streams are saved on the laptop as blurred + original. Both are deleted after 14 days. Laptop recordings can only be downloaded on the laptop itself, because the original is unblurred.
 - **Before going live:**
   - **Hide** buttons (People, Plates, Text, Location). In Laptop webcam mode they switch the laptop pipeline's categories.
-  - **Guest face scan**: Apple's face finder checks there's one face. The guest must agree. Faces are numbered, never named, kept in memory only, and deleted when the live stream ends. Not used for blurring until the faces model is in.
+  - **Guest face scan**: takes 3 pictures, each with exactly one face. The guest must agree. Faces are numbered, never named, kept in memory only, and deleted when the live stream ends.
   - **Live on Twitch** (the default, with a confirmation) or **Private test**.
-- **Blurring on the phone:** Phone mode now blurs faces and text with Apple's built-in detectors (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. On my iPhone it took 7–11 ms per frame at 30 fps. It's a stand-in until our own models are converted to Core ML. Screens and location are laptop only.
+- **Guest recognition (Phone mode):** scanned guests stay clear and everyone else is blurred.
+  - **How:** each face is lined up on its eyes, nose and mouth, then turned into 128 numbers by **SFace**, a pretrained face-recognition model from OpenCV's model zoo (Apache-2.0). I converted it to Core ML with `phone_app/ios/tools/make_face_model.py`, which also checks the result matches OpenCV's own SFace. The model stays out of git, like our other models.
+  - **When a face is shown:** only if it matches a guest with similarity of at least 0.50 in two frames in a row. Anything in doubt is blurred.
+  - **Tested on my iPhone:** I scored 0.92–0.99 and stayed clear. A photo of someone else scored 0.03–0.38 and was blurred in all ~960 frames. It added about 18 ms per frame.
+  - **Limits:** this is the phone's own recognizer, separate from the faces lead's tracker on the laptop. I've only tested one guest and one stranger so far.
+- **Blurring on the phone:** Phone mode blurs faces and text with Apple's built-in detectors (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. On my iPhone it took 7–11 ms per frame at 30 fps. It's a stand-in until our own models are converted to Core ML. Screens and location are laptop only.
 - **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - I first tried a streaming library (HaishinKit), but it pulled in about 400 MB of packages, so I wrote only the part we need.
 
@@ -59,6 +64,7 @@ I also found the browser was showing old copies of the dashboard files after upd
 
 **Not done yet.**
 - Tap-to-unblur needs track IDs from the faces detector.
+- Guest recognition on the laptop source (the laptop still blurs every face), and testing the phone's recognizer with more people, lighting and angles.
 - The glasses source in the iPhone app (Meta Wearables Device Access Toolkit).
 - The team agreeing to update CLAUDE.md's "never store raw frames" for the opt-in recordings.
 - A pairing code so only my phone can connect when using `--lan`.

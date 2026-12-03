@@ -39,3 +39,7 @@ xcuserdata/
 .DS_Store
 .vscode/
 .idea/
+
+# --- Guest recognition model for the iPhone app (rebuild: phone_app/ios/tools/make_face_model.py) ---
+*.mlpackage/
+*.mlmodel
