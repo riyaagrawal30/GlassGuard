@@ -10,9 +10,13 @@
 //      blurred instead, so nothing private slips through on a slow frame.
 // Viewers (Twitch) and the blurred recording only ever get this output.
 //
+// Guests: when guests were scanned, each face is also checked against their faceprints
+// (GuestRecognition.swift). Only a face recognized in two frames in a row is left clear; everything in
+// doubt stays blurred.
+//
 // This is a stand-in: the team's own detectors (detectors/*.py) run on the laptop. Converted
 // to Apple's model format (Core ML) they can replace Vision here. Screens and location are
-// laptop-only for now. Guests aren't unblurred on the phone yet (that needs the face model).
+// laptop-only for now.
 
 import CoreImage
 import CoreVideo
@@ -26,6 +30,7 @@ final class PhoneBlurPipeline {
         let status: String      // "ok", or why the whole frame was blurred: "late" / "error"
         let found: Int          // boxes detected in this frame
         let boxes: Int          // boxes blurred (found now + still held from the last half second)
+        let guestsShown: Int    // faces recognized as guests and left clear
         let ms: Double
     }
 
@@ -41,6 +46,15 @@ final class PhoneBlurPipeline {
     let faceMargin: CGFloat = 0.30, textMargin: CGFloat = 0.15
 
     private var held: [(box: CGRect, until: CFTimeInterval)] = []
+    /// Scanned guests' faceprints (set from the app; read on the camera queue, so behind `lock`).
+    private var guests: [GuestPrint] = []
+    /// Faces that matched a guest in the previous frame: a face is shown only if it matches again.
+    private var lastMatches: [(box: CGRect, number: Int)] = []
+    private var lastMatchTime: CFTimeInterval = 0
+    private var framesWithGuests = 0
+    /// Recent checked faces (similarity to the closest guest, and whether shown), for the developer check.
+    private var checked: [(score: Float, shown: Bool)] = []
+    var logMatches = false
     private var loggedError = false
     private var heldFrameSize = CGSize.zero
     private var framesWithFaces = 0, framesWithText = 0
@@ -60,8 +74,14 @@ final class PhoneBlurPipeline {
         var found: [CGRect] = []
         var status = "ok"
 
-        let faces = VNDetectFaceRectanglesRequest()
+        lock.lock(); let guests = self.guests; lock.unlock()
+        let recognizer = FaceRecognizer.shared
+        let recognize = hideFaces && !guests.isEmpty && recognizer.available
+        // With guests, also find the eyes, nose and mouth (needed to recognize a face).
+        let faceMarks = VNDetectFaceLandmarksRequest(), faceRects = VNDetectFaceRectanglesRequest()
+        let faces: VNRequest = recognize ? faceMarks : faceRects
         let text = VNDetectTextRectanglesRequest()
+        var guestBoxes: [CGRect] = []
         var requests: [VNRequest] = []
         if hideFaces { requests.append(faces) }
         if hideText { requests.append(text) }
@@ -75,15 +95,23 @@ final class PhoneBlurPipeline {
                         return r.insetBy(dx: -r.width * margin, dy: -r.height * margin)
                     }
                 }
-                let faceBoxes = hideFaces ? rects(faces.results ?? [], margin: faceMargin) : []
+                var faceResults = hideFaces ? ((recognize ? faceMarks.results : faceRects.results) ?? []) : []
+                if recognize {
+                    let (shown, rest) = matchGuests(faceResults, guests: guests, image: image, now: start)
+                    guestBoxes = rects(shown, margin: faceMargin)   // same margin as held face boxes, to compare them
+                    faceResults = rest
+                }
+                let faceBoxes = rects(faceResults, margin: faceMargin)
                 let textBoxes = hideText ? rects(text.results ?? [], margin: textMargin) : []
                 found = faceBoxes + textBoxes
                 lock.lock()
-                if !faceBoxes.isEmpty { framesWithFaces += 1 }
+                if !faceBoxes.isEmpty || !guestBoxes.isEmpty { framesWithFaces += 1 }
                 if !textBoxes.isEmpty { framesWithText += 1 }
+                if !guestBoxes.isEmpty { framesWithGuests += 1 }
                 lock.unlock()
             } catch {
                 status = "error"
+                guestBoxes = []
                 if !loggedError { loggedError = true; print("[GlassGuard] blur: detector error: \(error)") }
             }
         }
@@ -99,26 +127,66 @@ final class PhoneBlurPipeline {
             held.removeAll { Self.overlap($0.box, box) > 0.3 }
             held.append((box: box, until: now + holdSeconds))
         }
+        // A face recognized as a guest again lets go of its own held box (from a frame where it
+        // wasn't recognized yet), so a guest is shown right away instead of half a second later.
+        for box in guestBoxes { held.removeAll { Self.overlap($0.box, box) > 0.5 } }
         let boxes = held.map(\.box)
 
         let safe = status == "ok" ? blurBoxes(image, boxes) : blurAll(image)
         guard let buffer = render(safe, size: extent.size) else { return nil }
         let ms = (CACurrentMediaTime() - start) * 1000
         record(ms: ms, failed: status != "ok")
-        return Output(buffer: buffer, image: safe, status: status, found: found.count, boxes: boxes.count, ms: ms)
+        return Output(buffer: buffer, image: safe, status: status, found: found.count, boxes: boxes.count,
+                      guestsShown: status == "ok" ? guestBoxes.count : 0, ms: ms)
+    }
+
+    // MARK: - Guests
+
+    /// The guests to leave unblurred (empty = blur every face).
+    func setGuests(_ list: [GuestPrint]) {
+        lock.lock(); guests = list; lock.unlock()
+    }
+
+    /// Splits the faces into guests to show and faces to blur. A face is shown only if it matches a
+    /// guest now AND matched the same guest at the same place in the previous frame (a one-frame
+    /// lookalike stays blurred). At most the 4 biggest faces are checked; the rest are blurred.
+    private func matchGuests(_ faces: [VNFaceObservation], guests: [GuestPrint], image: CIImage,
+                             now: CFTimeInterval) -> (show: [VNFaceObservation], blur: [VNFaceObservation]) {
+        if now - lastMatchTime > 0.4 { lastMatches = [] }   // too long ago to count as the previous frame
+        var show: [VNFaceObservation] = [], blur: [VNFaceObservation] = [], matches: [(box: CGRect, number: Int)] = []
+        let biggest = Set(faces.sorted { $0.boundingBox.width > $1.boundingBox.width }.prefix(4).map(\.uuid))
+        for face in faces {
+            guard biggest.contains(face.uuid), let faceprint = FaceRecognizer.shared.faceprint(of: face, in: image),
+                  let best = FaceRecognizer.bestMatch(faceprint, among: guests) else { blur.append(face); continue }
+            let seenBefore = lastMatches.contains { $0.number == best.number && Self.overlap($0.box, face.boundingBox) > 0.3 }
+            let shown = best.score >= FaceRecognizer.threshold && seenBefore
+            if logMatches { lock.lock(); checked.append((best.score, shown)); lock.unlock() }
+            if best.score >= FaceRecognizer.threshold { matches.append((face.boundingBox, best.number)) }
+            if shown { show.append(face) } else { blur.append(face) }
+        }
+        lastMatches = matches
+        lastMatchTime = now
+        return (show, blur)
+    }
+
+    /// The faces checked since the last call (developer check), then clears the list.
+    func takeChecked() -> [(score: Float, shown: Bool)] {
+        lock.lock(); defer { checked = []; lock.unlock() }
+        return checked
     }
 
     /// Median and slowest-5% processing time, frames, fully blurred frames, and how many frames had
     /// a face / text found.
-    func stats() -> (p50: Double, p95: Double, frames: Int, failClosed: Int, withFaces: Int, withText: Int) {
+    func stats() -> (p50: Double, p95: Double, frames: Int, failClosed: Int, withFaces: Int, withText: Int, withGuests: Int) {
         lock.lock(); defer { lock.unlock() }
         let sorted = times.sorted()
         func pct(_ p: Double) -> Double { sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))] }
-        return (pct(0.5), pct(0.95), frames, failClosed, framesWithFaces, framesWithText)
+        return (pct(0.5), pct(0.95), frames, failClosed, framesWithFaces, framesWithText, framesWithGuests)
     }
 
     func resetStats() {
-        lock.lock(); times = []; frames = 0; failClosed = 0; framesWithFaces = 0; framesWithText = 0; lock.unlock()
+        lock.lock(); times = []; frames = 0; failClosed = 0; framesWithFaces = 0; framesWithText = 0; framesWithGuests = 0
+        lock.unlock()
     }
 
     /// How much two boxes overlap: shared area / combined area (0 = apart, 1 = the same box).

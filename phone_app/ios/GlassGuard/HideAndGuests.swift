@@ -9,11 +9,11 @@
 //   Following the product doc's privacy rules:
 //   - the guest must agree (the streamer confirms that before adding them),
 //   - guests are numbered ("Guest 1"), never linked to a name,
-//   - the face picture is kept IN MEMORY ONLY (never saved to disk), and
+//   - the face picture and its faceprints are kept IN MEMORY ONLY (never saved to disk), and
 //   - all guest faces are deleted when a live stream ends (or the app closes).
-//   Not used for blurring yet: the faces lead's model will turn each face into numbers
-//   (an embedding) and keep only those. Apple's built-in face finder (Vision) is used here
-//   only to check that a face is in the picture and to crop it.
+//   The scan takes three pictures a moment apart. Each must show exactly one face, which is
+//   turned into a faceprint (GuestRecognition.swift). While streaming from the Phone, a face that matches
+//   a guest's faceprints is left clear; every other face is blurred.
 
 import AVFoundation
 import SwiftUI
@@ -70,7 +70,8 @@ final class HideSettings: ObservableObject {
 struct Guest: Identifiable {
     let id = UUID()
     let number: Int
-    let face: UIImage   // in memory only
+    let face: UIImage       // in memory only
+    let prints: [[Float]]   // faceprints from the scan, in memory only
 }
 
 @MainActor
@@ -78,10 +79,10 @@ final class GuestsStore: ObservableObject {
     @Published private(set) var guests: [Guest] = []
     private var next = 1
 
-    func add(_ face: UIImage) {
-        guests.append(Guest(number: next, face: face))
+    func add(_ face: UIImage, prints: [[Float]]) {
+        guests.append(Guest(number: next, face: face, prints: prints))
         next += 1
-        print("[GlassGuard] guests: added Guest \(next - 1) (kept in memory only)")
+        print("[GlassGuard] guests: added Guest \(next - 1) with \(prints.count) faceprint(s) (kept in memory only)")
     }
 
     func remove(_ guest: Guest) { guests.removeAll { $0.id == guest.id } }
@@ -128,11 +129,15 @@ struct HideChips: View {
 struct GuestsRow: View {
     @EnvironmentObject var guests: GuestsStore
     var canScan: Bool
+    var phoneSource = true
     var onScan: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Guests (not blurred)").font(.caption).foregroundStyle(.secondary)
+            Text(!FaceRecognizer.shared.available ? "Guests: this build has no face model, so every face stays blurred"
+                 : phoneSource ? "Guests (recognized and not blurred)"
+                 : "Guests: recognized on the Phone source only (the laptop blurs every face for now)")
+                .font(.caption).foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     Button(action: onScan) {
@@ -175,6 +180,7 @@ struct GuestScanPanel: View {
     @EnvironmentObject var guests: GuestsStore
     var onClose: () -> Void
     @State private var found: UIImage?
+    @State private var prints: [[Float]] = []
     @State private var message = "Point the camera at the guest's face, then tap Scan."
     @State private var agreed = false
     @State private var scanning = false
@@ -199,11 +205,12 @@ struct GuestScanPanel: View {
                 HStack {
                     Button("Retake") {
                         self.found = nil
+                        prints = []
                         agreed = false
                         message = "Point the camera at the guest's face, then tap Scan."
                     }
                     .buttonStyle(.bordered)
-                    Button("Add guest") { guests.add(found); onClose() }
+                    Button("Add guest") { guests.add(found, prints: prints); onClose() }
                         .buttonStyle(.borderedProminent).disabled(!agreed)
                 }
             } else {
@@ -212,33 +219,78 @@ struct GuestScanPanel: View {
                 }
                 .buttonStyle(.borderedProminent).disabled(scanning || !direct.cameraReady)
             }
-            Text("The face is kept in memory only, never saved, and deleted when the live stream ends.")
+            Text("The face and its faceprint are kept in memory only, never saved, and deleted when the live stream ends.")
                 .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
     }
 
-    /// Take one picture and check (with Apple's face finder) that exactly one face is in it.
+    /// Three pictures a moment apart -> the guest's faceprints (see GuestScan.capture).
     private func scan() {
         scanning = true
-        direct.camera.snapshot { image in
+        message = "Hold still…"
+        Task {
+            let result = await GuestScan.capture(camera: direct.camera)
             scanning = false
-            guard let image else { message = "Couldn't get a picture. Try again."; return }
-            let request = VNDetectFaceRectanglesRequest()
-            try? VNImageRequestHandler(cgImage: image).perform([request])
-            let faces = request.results ?? []
-            guard faces.count == 1, let face = faces.first else {
-                message = faces.isEmpty ? "No face found. Move closer and make sure the face is lit."
-                                        : "\(faces.count) faces found. Scan one guest at a time."
-                return
+            switch result {
+            case let .failure(problem): message = problem
+            case let .success(face, faceprints):
+                found = face
+                prints = faceprints
+                message = "Face found. Check the guest agreed, then add them."
             }
-            // Vision's box is 0-1 with the origin at the bottom-left; crop with some margin.
-            let w = CGFloat(image.width), h = CGFloat(image.height)
-            var box = CGRect(x: face.boundingBox.minX * w, y: (1 - face.boundingBox.maxY) * h,
-                             width: face.boundingBox.width * w, height: face.boundingBox.height * h)
-            box = box.insetBy(dx: -box.width * 0.25, dy: -box.height * 0.25).intersection(CGRect(x: 0, y: 0, width: w, height: h))
-            found = image.cropping(to: box).map { UIImage(cgImage: $0) }
-            message = "Face found. Check the guest agreed, then add them."
-            print("[GlassGuard] guests: scan found 1 face")
         }
+    }
+}
+
+/// The guest scan's work, shared with the developer check (-glassguard-faceid-check).
+enum GuestScan {
+    enum Result {
+        case success(face: UIImage, prints: [[Float]])
+        case failure(String)
+    }
+
+    /// Takes `pictures` camera pictures about a quarter second apart. Each must show exactly one
+    /// face; each face becomes a faceprint. The faceprints must agree with each other (same person,
+    /// held still), so a bad picture can't become a guest. Nothing is saved.
+    static func capture(camera: PhoneCameraSource, pictures: Int = 3) async -> Result {
+        guard FaceRecognizer.shared.available else {
+            return .failure("This build has no face model (phone_app/ios/tools/make_face_model.py), so guests can't be recognized.")
+        }
+        var thumbnail: UIImage?
+        var prints: [[Float]] = []
+        for n in 0..<pictures {
+            if n > 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
+            guard let image = await withCheckedContinuation({ done in camera.snapshot { done.resume(returning: $0) } }) else {
+                return .failure("Couldn't get a picture. Try again.")
+            }
+            let found = await Task.detached { () -> (count: Int, faceprint: [Float]?, crop: CGImage?) in
+                let request = VNDetectFaceLandmarksRequest()
+                try? VNImageRequestHandler(cgImage: image).perform([request])
+                let faces = request.results ?? []
+                guard faces.count == 1, let face = faces.first else { return (faces.count, nil, nil) }
+                let faceprint = FaceRecognizer.shared.faceprint(of: face, in: CIImage(cgImage: image))
+                // Thumbnail: Vision's box is 0-1 with the origin at the bottom-left; crop with some margin.
+                let w = CGFloat(image.width), h = CGFloat(image.height)
+                var box = CGRect(x: face.boundingBox.minX * w, y: (1 - face.boundingBox.maxY) * h,
+                                 width: face.boundingBox.width * w, height: face.boundingBox.height * h)
+                box = box.insetBy(dx: -box.width * 0.25, dy: -box.height * 0.25).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+                return (1, faceprint, image.cropping(to: box))
+            }.value
+            if found.count == 0 { return .failure("No face found. Move closer and make sure the face is lit.") }
+            if found.count > 1 { return .failure("\(found.count) faces found. Scan one guest at a time.") }
+            guard let faceprint = found.faceprint else {
+                return .failure("The face is too small or turned away. Move closer and face the camera.")
+            }
+            prints.append(faceprint)
+            if thumbnail == nil { thumbnail = found.crop.map { UIImage(cgImage: $0) } }
+        }
+        // The pictures should all be the same person: compare every pair.
+        var lowest: Float = 1
+        for a in 0..<prints.count {
+            for b in (a + 1)..<prints.count { lowest = min(lowest, FaceRecognizer.similarity(prints[a], prints[b])) }
+        }
+        print("[GlassGuard] guests: scan found 1 face in \(prints.count) pictures, lowest agreement \(String(format: "%.2f", lowest))")
+        guard lowest >= 0.5, let thumbnail else { return .failure("The pictures didn't agree. Hold still and scan again.") }
+        return .success(face: thumbnail, prints: prints)
     }
 }

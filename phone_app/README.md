@@ -16,14 +16,15 @@ It has two tabs: **Stream** (go live on Twitch) and **Recordings** (saved copies
 
 Before going live:
 - **Hide** (People · Plates · Text · Location): tap to choose what to blur. With **Laptop webcam** these switch the laptop pipeline's categories on and off (`faces`, `text_plates`, `location`). With **Phone**, People turns face blurring on or off and Text/Plates turns text blurring on or off (plates are text to the detector); Screens and Location aren't covered on the phone yet.
-- **Guests (not blurred)** → **Scan**: the preview shows the phone camera with a face guide (also in Laptop webcam mode); point it at the guest and tap Scan.
-  - Apple's built-in face finder checks there's exactly one face, and the app crops it.
+- **Guests (recognized and not blurred)** → **Scan**: the preview shows the phone camera with a face guide (also in Laptop webcam mode); point it at the guest, ask them to hold still, and tap Scan.
+  - The app takes 3 pictures a quarter second apart. Each must show exactly one face, and the three must agree (same person), or the scan asks to retake.
+  - Each face becomes a **faceprint**: 128 numbers from a pretrained face-recognition model (see "Guest recognition" below).
   - Tick "This person agreed…", then add them as Guest 1, 2… with **no names**.
-  - Following the product doc, faces are kept **in memory only** (never saved) and **deleted when a live stream ends**. Long-press a guest to remove them.
-  - They aren't used for blurring yet: the faces lead's model will turn each face into numbers and keep only those.
+  - Following the product doc, faces and faceprints are kept **in memory only** (never saved) and **deleted when a live stream ends**. Long-press a guest to remove them.
+  - While streaming from **Phone**, a recognized guest stays clear and every other face is blurred. With **Laptop webcam**, the laptop still blurs every face (it has no recognizer yet).
 - **Live on Twitch | Private test | Record only** (Record only is Phone source only):
   - **Record only** is for collecting training data: no Twitch, no blur. It saves the **original** video plus a **session log**; see "Data collection" below.
-  - **Live** is the default and goes out on your channel for anyone to watch. The app asks you to confirm first, and reminds you nothing is blurred in Phone mode.
+  - **Live** is the default and goes out on your channel for anyone to watch. The app asks you to confirm first, and reminds you what the phone blurs.
   - **Private test** is Twitch's bandwidth test: Twitch receives the stream but nobody can watch it.
 
 ⚙︎ **Stream settings** (top right):
@@ -46,7 +47,25 @@ If anything fails, the reason is written under the preview.
 
 **Measured on an iPhone 18 Pro (portrait version, before the switch to landscape):** 7–11 ms per frame typical, 12–20 ms at the slow end, at 28–30 fps, with 0 frames needing the fail-closed blur. A picture with "MAIN ST" and "ABC 1234" had both lines found and blurred, in 4 ms.
 
-This is a stand-in: the team's own detectors (`detectors/*.py`) run on the laptop. Converted to Apple's model format (Core ML), they can replace Vision here. Guests aren't unblurred on the phone yet; that needs the faces model.
+This is a stand-in: the team's own detectors (`detectors/*.py`) run on the laptop. Converted to Apple's model format (Core ML), they can replace Vision here.
+
+## Guest recognition (who is NOT blurred)
+
+When guests were scanned, every face found in a frame is also checked against them (`GuestRecognition.swift`):
+
+1. **Find:** Vision finds the face and 5 points on it: both eyes, the nose tip, the mouth corners.
+2. **Line up:** the face is straightened and cut out at 112×112 with those points in fixed places (the standard layout the model was trained on).
+3. **Faceprint:** **SFace**, a pretrained face-recognition network from OpenCV's model zoo (Apache-2.0, 99.4% on the LFW face benchmark), turns it into 128 numbers. Same person → similar numbers.
+4. **Decide:** the face stays clear only if it's close enough to a guest's faceprint (similarity **≥ 0.50**) **in two frames in a row** at the same place. Everything in doubt is blurred: no model, eyes or mouth not found, a face under 48 px wide, a low score, a one-frame lookalike, or more than 4 faces (only the 4 biggest are checked).
+
+**Measured on an iPhone 18 Pro** (`-glassguard-faceid-check`, front camera, about 1,000 frames each):
+- The scanned guest scored **0.92–0.99** facing the camera (0.58 at worst while moving) and was left clear in every frame after the first.
+- A **different person** (a photo held to the camera) scored **0.03–0.38**: blurred in all ~960 frames, never shown.
+- Blur with recognition: **18 ms** per frame (p95 22–27 ms), no fail-closed frames.
+
+OpenCV suggests 0.363 for SFace; GlassGuard uses 0.50 because showing a stranger is worse than blurring a guest. Tested with one guest and one stranger so far: more people, lighting and angles still need testing.
+
+**The model file** (`ios/GlassGuard/SFace.mlpackage`, 18 MB) stays out of git like all models. Build it once with `ios/tools/make_face_model.py` (the commands are at the top of that file): it downloads nothing itself. It converts OpenCV's `face_recognition_sface_2021dec.onnx` to Core ML and checks that the result matches OpenCV's own SFace. Without the file, the app still builds and runs, but nobody is recognized: every face stays blurred and the Guests row says so.
 
 ## Data collection (Record only)
 
@@ -98,9 +117,11 @@ With **Save a copy** on:
 |---|---|
 | `GlassGuardApp.swift` | Starts the app with its two tabs, and runs the 14-day clean-up on every launch. |
 | `StreamView.swift` | The Stream tab (source picker, preview with flip button, Live / Private test, Go live with confirmation) and the ⚙︎ settings sheet. |
-| `PhoneBlur.swift` | Blurring on the phone: Vision faces + text, mosaic blur, fail-closed (150 ms budget). |
+| `PhoneBlur.swift` | Blurring on the phone: Vision faces + text, mosaic blur, fail-closed (150 ms budget), recognized guests left clear. |
 | `DataSessions.swift` | Record only: session folders, `session.json`, the session log form, .zip export. |
-| `HideAndGuests.swift` | The Hide buttons and the guest face scan, with guests kept in memory only. |
+| `HideAndGuests.swift` | The Hide buttons and the guest face scan (3 pictures → faceprints), with guests kept in memory only. |
+| `GuestRecognition.swift` | Guest recognition: lines up each face and turns it into a faceprint with SFace (Core ML), then compares it with the guests'. |
+| `SFace.mlpackage` (not in git) | The face-recognition model, made by `ios/tools/make_face_model.py`. |
 | `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Skips frames (instead of queueing them) on a slow network. |
 | `FrameSources.swift` | The phone camera, back or front. `flip()` swaps cameras mid-stream. Every frame leaves as **landscape 1280×720** (16:9), upright, level and not mirrored. **Both cameras** follow how you hold the phone (Apple's RotationCoordinator gives each camera its *own* correct angle; the front camera needs a different one from the back camera). Both capture their **full 4:3 picture (1920×1440)**. Held upright, that's 1440 wide and the middle 16:9 strip is used (a third wider than a 16:9 mode). Held sideways, the full width is used. |
 | `H264Encoder.swift` | The iPhone's hardware video encoder (VideoToolbox): H.264, 30 fps, 2.5 Mbit/s, a keyframe every 2 s. |
@@ -155,4 +176,5 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-front-check` | With someone facing the front camera: tries every front-camera mode and logs which rotation makes the face upright (frames checked in memory, nothing saved) |
 | `-glassguard-start-front` | Start on the front camera (to check its frames come out 1280×720) |
 | `-glassguard-scan-check` | Opens and closes the guest scan, and logs whether the camera view stays connected |
+| `-glassguard-faceid-check [s]` | Front camera: scans the first face it sees as Guest 1, then for s seconds (default 40) logs every 2 s how many faces were shown vs. blurred and their similarity to the guest. Show it someone else to test a stranger. Nothing is saved; the guest is deleted at the end |
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |

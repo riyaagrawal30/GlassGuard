@@ -66,6 +66,8 @@ final class FrameSink {
     private var startTime: CFTimeInterval = 0
     private var wantPreview = false
     private var count = 0
+    /// Guests left clear in the latest frame (for the "guest shown" note under the preview).
+    private(set) var lastGuestsShown = 0
 
     func set(stream: H264Encoder?, original: H264Encoder?, publisher: RTMPPublisher?, start: CFTimeInterval) {
         lock.lock()
@@ -86,6 +88,7 @@ final class FrameSink {
         original?.encode(pixels, timestampMs: ms)   // the unblurred copy, before any blur
         guard stream != nil || preview else { return }
         guard let out = blur.process(pixels) else { return }
+        lastGuestsShown = out.guestsShown
         if let stream {
             // Slow network: more than ~2 s of video still waiting to go out. Skip this frame
             // instead of queueing it, so viewers never fall further behind.
@@ -167,6 +170,12 @@ final class DirectStreamer: ObservableObject {
     func setHide(_ hidden: Set<HideCategory>) {
         sink.blur.hideFaces = hidden.contains(.people)
         sink.blur.hideText = hidden.contains(.text) || hidden.contains(.plates)
+    }
+
+    /// Scanned guests: faces that match them are left clear (Phone source).
+    func setGuests(_ guests: [GuestPrint]) {
+        sink.blur.setGuests(guests)
+        print("[GlassGuard] faceid: \(guests.count) guest(s) to recognize")
     }
 
     // MARK: - Camera
@@ -342,6 +351,7 @@ final class DirectStreamer: ObservableObject {
         let what = [sink.blur.hideFaces ? "faces" : nil, sink.blur.hideText ? "text" : nil].compactMap { $0 }
         blurInfo = what.isEmpty ? "Nothing selected to hide"
             : "Blurring \(what.joined(separator: " & ")) on this phone · \(Int(b.p50.rounded())) ms per frame"
+            + (sink.lastGuestsShown > 0 ? " · guest shown" : "")
         guard state == .live else { return }
         let seconds = max(1, CACurrentMediaTime() - startTime)
         let fps = Double(sent) / seconds
@@ -357,7 +367,7 @@ final class DirectStreamer: ObservableObject {
             + (mode != .recordOnly && saveCopy ? " · saving a copy" : "")
         if Int(seconds) % 5 == 0 {
             print("[GlassGuard] direct: \(detail) | blur p50 \(Int(b.p50)) ms, p95 \(Int(b.p95)) ms, "
-                  + "\(b.frames) frames, \(b.failClosed) fully blurred, faces found in \(b.withFaces), text in \(b.withText)")
+                  + "\(b.frames) frames, \(b.failClosed) fully blurred, faces found in \(b.withFaces), text in \(b.withText), guest shown in \(b.withGuests)")
         }
     }
 
