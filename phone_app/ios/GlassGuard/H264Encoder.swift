@@ -3,7 +3,7 @@
 // In plain words: raw camera frames are huge (about 3.5 MB each at 1280 x 720). This hands
 // them to Apple's VideoToolbox, which uses the phone's video chip to squeeze them into
 // H.264, the format Twitch and Kick expect, at about 2.5 Mbit/s. Settings match what the
-// platforms ask for: a keyframe every 2 seconds, no B-frames (frames are never reordered).
+// platforms ask for: a keyframe every 1 s on the stream (2 s for saved copies), no B-frames.
 //
 // Low delay (the stream encoder): Apple's low-latency mode hands each frame out as soon as it's
 // compressed instead of holding a few back to plan the bitrate. The bitrate can be changed
@@ -62,12 +62,17 @@ final class H264Encoder {
         }
         _ = set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)   // no B-frames
         if self.lowLatency { _ = set(kVTCompressionPropertyKey_MaxFrameDelayCount, 0 as CFNumber) }   // hold nothing back
-        _ = set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 2 as CFNumber)
+        // A keyframe is where a viewer's player can start. Twitch cuts its low-latency stream at
+        // keyframes, so the stream sends one every second (Twitch allows up to 2 s); saved copies
+        // every 2 s, which looks slightly better at the same size.
+        _ = set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (self.lowLatency || lowLatency ? 1 : 2) as CFNumber)
+        _ = set(kVTCompressionPropertyKey_MaxKeyFrameInterval, ((self.lowLatency || lowLatency ? 1 : 2) * fps) as CFNumber)
         _ = set(kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
         VTCompressionSessionPrepareToEncodeFrames(session)
         self.session = session
         setBitRate(bitRate)
-        print("[GlassGuard] encoder: \(self.lowLatency ? "low-latency mode" : "normal mode"), \(bitRate / 1000) kbit/s")
+        print("[GlassGuard] encoder: \(self.lowLatency ? "low-latency mode" : "normal mode"), \(bitRate / 1000) kbit/s, "
+              + "keyframe every \(lowLatency ? 1 : 2) s")
     }
 
     /// Change the bitrate, also mid-stream (used when the network can't keep up).

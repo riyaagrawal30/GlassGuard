@@ -39,15 +39,19 @@ If anything fails, the reason is written under the preview.
 ## Stream delay (how far behind viewers are)
 
 **The phone's part is now about 16 ms.** That's measured from a camera frame to it being handed to the network, in a 30-second private Twitch test on an iPhone 18 Pro: 15–18 ms typical, 19–21 ms at the slow end, encoder 6–7 ms, 29 fps, nothing queued or skipped. What keeps it low:
+- **A keyframe every second:** a keyframe is where a viewer's player can start, and Twitch cuts its low-latency stream at keyframes, so 1 s instead of 2 s takes up to a second off Twitch's part. Twitch allows up to 2 s. Saved copies keep 2 s.
 - **Low-latency encoder:** Apple's low-latency mode (`EnableLowLatencyRateControl`) hands each frame out as soon as it's compressed, with no frames held back (`MaxFrameDelayCount 0`) and no B-frames. Saved copies use the normal mode.
 - **No packet bundling:** TCP "no delay" is on, so small packets go out immediately.
 - **Short send queue:** frames are skipped (not queued) once about **0.5 s** of video is waiting to send. It was ~2.4 s before, which on a slow network let a 2-second delay build up.
 - **Adaptive bitrate:** when frames are skipped or the queue fills, the bitrate drops 30% (down to 0.8 Mbit/s). After 5 calm seconds it climbs back 10% at a time to 2.5 Mbit/s.
 - **On screen:** the status line under the controls shows **phone delay N ms** while streaming.
 
-**The rest is Twitch: about 2–3 s in Low latency mode, 5–10 s in Normal.** Twitch re-processes the stream, then viewers' players buffer it. The app can't change that part, but two settings keep it short:
+**The rest is Twitch: about 2–3 s in Low latency mode, 5–10 s in Normal.** Twitch re-processes the stream, then viewers' players buffer it. The app can't change that part, but these settings keep it short:
 1. **Your channel:** dashboard.twitch.tv → Settings → Stream → **Latency mode: Low latency**. If it's set to Normal, expect 5–10 s.
 2. **Viewers:** in the Twitch player, ⚙︎ → Advanced → **Low Latency** must be on (the default). A viewer who pauses stays behind until they refresh.
+3. **Watch on "Source" quality** if there's a choice. The other qualities are re-encoded by Twitch, which adds time.
+
+**Twitch's own number:** in the player on twitch.tv, open ⚙︎ → Advanced → **Video Stats**. "Latency To Broadcaster" is Twitch's measured delay, and "Latency Mode" should say Low Latency. The phone adds ~16 ms on top of the camera itself.
 
 **Measuring the total yourself:**
 1. Go live.

@@ -146,7 +146,7 @@ final class DirectStreamer: ObservableObject {
     static let minBitRate = 800_000
     /// The stream's bitrate right now: lowered when the network can't keep up, raised again when it can.
     private var bitRate = DirectStreamer.bitRate
-    private var lastSkipped = 0, calmSeconds = 0
+    private var lastSkipped = 0, calmSeconds = 0, keyframes = 0
     /// Time from a camera frame to it being handed to the network (ms), for the delay readout.
     private let delays = DelayMeter()
     private var streamEncoder: H264Encoder?
@@ -280,6 +280,7 @@ final class DirectStreamer: ObservableObject {
         let stream = makeEncoder(lowLatency: true) { [weak self, weak publisher] frame in
             let captured = streamStart + Double(frame.timestampMs) / 1000
             publisher?.send(frame) { delays.add((CACurrentMediaTime() - captured) * 1000) }
+            if frame.isKeyframe { Task { @MainActor in self?.keyframes += 1 } }
             blurredRecorder?.append(frame)
             Task { @MainActor in self?.sent += 1; self?.bytes += frame.data.count }
         }
@@ -323,7 +324,7 @@ final class DirectStreamer: ObservableObject {
         streamEncoder = stream
         originalEncoder = original
         startTime = start
-        sent = 0; skipped = 0; bytes = 0
+        sent = 0; skipped = 0; bytes = 0; keyframes = 0
         flippedDuringSession = false
         sink.blur.resetStats()
         sink.set(stream: stream, original: original, publisher: publisher, start: startTime)
@@ -391,7 +392,7 @@ final class DirectStreamer: ObservableObject {
             let encMode = streamEncoder?.lowLatency == true ? "low-latency" : "normal"
             let queuedKB = (publisher?.pendingBytes ?? 0) / 1000
             let delayText = "phone delay p50 \(Int(delay.p50)) ms p95 \(Int(delay.p95)) ms"
-            let encText = "(encoder \(Int(enc.p50))/\(Int(enc.p95)) ms, \(encMode)), target \(bitRate / 1000) kbit/s, queued \(queuedKB) KB"
+            let encText = "\(keyframes) keyframes so far (encoder \(Int(enc.p50))/\(Int(enc.p95)) ms, \(encMode)), target \(bitRate / 1000) kbit/s, queued \(queuedKB) KB"
             let blurText = "blur p50 \(Int(b.p50)) ms, p95 \(Int(b.p95)) ms, \(b.frames) frames, \(b.failClosed) fully blurred, "
                 + "faces found in \(b.withFaces), text in \(b.withText), guest shown in \(b.withGuests)"
             print("[GlassGuard] direct: \(detail) | \(delayText) \(encText) | \(blurText)")
