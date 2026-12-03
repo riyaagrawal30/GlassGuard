@@ -1,4 +1,5 @@
-"""Scores the participant classifier against its baseline, one prediction per face track.
+"""Scores the participant classifier (XGBoost, if models/participants_xgb.json exists) against its baseline,
+one prediction per face track.
 
 Baseline: "the largest face is the guest". In every frame, the face with the biggest box is marked largest.
 A track is predicted guest if it is the largest face in at least half of its frames.
@@ -20,6 +21,7 @@ import argparse
 
 import pandas as pd
 
+from detectors import participants
 from eval.load_tracks import load_split
 
 
@@ -61,11 +63,25 @@ def main():
     args = parser.parse_args()
 
     rows = load_split(args.split)
-    result = score(track_labels(rows), largest_face_baseline(rows))
+    is_guest = track_labels(rows)
+    result = score(is_guest, largest_face_baseline(rows))
 
     print(f"Split {args.split}: {rows['video_id'].nunique()} videos, {result['tracks']:,} tracks "
           f"({result['guests']:,} guests, {result['bystanders']:,} bystanders)")
-    print("Baseline: largest face = guest")
+    report("Baseline: largest face = guest", result)
+
+    try:
+        model, threshold = participants.load_model()
+    except FileNotFoundError as missing:
+        print(f"\nXGBoost: skipped ({missing})")
+        return
+    p_guest = participants.guest_probability(model, rows)
+    print()
+    report(f"XGBoost participant classifier (threshold {threshold:.2f})", score(is_guest, p_guest >= threshold))
+
+
+def report(title, result):
+    print(title)
     print(f"  precision {result['precision']:.3f}  recall {result['recall']:.3f}  F1 {result['f1']:.3f}")
     print(f"  leak rate {result['leak_rate']:.1%}  over-blur rate {result['over_blur_rate']:.1%}")
     print(f"  confusion: TP {result['tp']}  FP {result['fp']}  FN {result['fn']}  TN {result['tn']}")
