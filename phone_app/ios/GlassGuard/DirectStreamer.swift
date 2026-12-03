@@ -132,7 +132,9 @@ final class DirectStreamer: ObservableObject {
     /// Called when a recording or data session has been finished (so the Recordings tab can refresh).
     var onRecordingSaved: (() -> Void)?
 
-    static let width: Int32 = 720, height: Int32 = 1280, fps = 30, bitRate = 2_500_000
+    /// Landscape 16:9, the usual shape for Twitch (both cameras; see FrameSources.swift).
+    static let width = Int32(PhoneCameraSource.outputWidth), height = Int32(PhoneCameraSource.outputHeight)
+    static let fps = 30, bitRate = 2_500_000
     private var streamEncoder: H264Encoder?
     private var originalEncoder: H264Encoder?
     private var publisher: RTMPPublisher?
@@ -355,7 +357,7 @@ final class DirectStreamer: ObservableObject {
             + (mode != .recordOnly && saveCopy ? " · saving a copy" : "")
         if Int(seconds) % 5 == 0 {
             print("[GlassGuard] direct: \(detail) | blur p50 \(Int(b.p50)) ms, p95 \(Int(b.p95)) ms, "
-                  + "\(b.frames) frames, \(b.failClosed) fully blurred")
+                  + "\(b.frames) frames, \(b.failClosed) fully blurred, faces found in \(b.withFaces), text in \(b.withText)")
         }
     }
 
@@ -384,27 +386,33 @@ final class DirectStreamer: ObservableObject {
         await startRecordOnly(place: "Developer test", wearer: "self-test", people: [], notes: "automatic test")
     }
 
-    /// Run the blur pipeline on a picture with known text, and report what it found.
+    /// Run known pictures (text like a street sign and a plate) through the same steps as camera
+    /// frames: the camera's frame conversion, then the blur. Reports what was found.
     func runBlurSelfTest() {
-        let size = CGSize(width: 720, height: 1280)
-        let format = UIGraphicsImageRendererFormat(); format.scale = 1
-        let picture = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-            UIColor(white: 0.35, alpha: 1).setFill(); ctx.fill(CGRect(origin: .zero, size: size))
-            let big: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 80), .foregroundColor: UIColor.white]
-            ("MAIN ST" as NSString).draw(at: CGPoint(x: 160, y: 300), withAttributes: big)
-            ("ABC 1234" as NSString).draw(at: CGPoint(x: 150, y: 900), withAttributes: big)
-        }
-        guard let cg = picture.cgImage else { return }
-        var buffer: CVPixelBuffer?
-        CVPixelBufferCreate(nil, 720, 1280, kCVPixelFormatType_32BGRA,
-                            [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &buffer)
-        guard let buffer else { return }
-        CIContext().render(CIImage(cgImage: cg), to: buffer)
-        sink.blur.hideText = true
-        for _ in 0..<5 { _ = sink.blur.process(buffer) }   // warm up
-        if let out = sink.blur.process(buffer) {
-            print("[GlassGuard] blur self-test: \(out.boxes) text box(es) found and blurred, status \(out.status), "
-                  + "\(Int(out.ms)) ms (picture has 2 lines of text: MAIN ST, ABC 1234)")
+        for (name, size) in [("wide 1920x1080", CGSize(width: 1920, height: 1080)),
+                             ("upright 1080x1920", CGSize(width: 1080, height: 1920))] {
+            let format = UIGraphicsImageRendererFormat(); format.scale = 1
+            let picture = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                UIColor(white: 0.35, alpha: 1).setFill(); ctx.fill(CGRect(origin: .zero, size: size))
+                let big: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 90), .foregroundColor: UIColor.white]
+                // Kept near the middle so it survives the strip cut from an upright picture.
+                ("MAIN ST" as NSString).draw(at: CGPoint(x: size.width / 2 - 200, y: size.height / 2 - 140), withAttributes: big)
+                ("ABC 1234" as NSString).draw(at: CGPoint(x: size.width / 2 - 220, y: size.height / 2 + 20), withAttributes: big)
+            }
+            guard let cg = picture.cgImage else { continue }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferCreate(nil, Int(size.width), Int(size.height), kCVPixelFormatType_32BGRA,
+                                [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &buffer)
+            guard let buffer else { continue }
+            CIContext().render(CIImage(cgImage: cg), to: buffer)
+            guard let frame = camera.landscapeFrame(buffer) else { continue }
+            sink.blur.hideText = true
+            for _ in 0..<5 { _ = sink.blur.process(frame) }   // warm up
+            if let out = sink.blur.process(frame) {
+                print("[GlassGuard] blur self-test (\(name) -> \(CVPixelBufferGetWidth(frame))x\(CVPixelBufferGetHeight(frame))): "
+                      + "\(out.found) text box(es) found, \(out.boxes) blurred, status \(out.status), \(Int(out.ms)) ms "
+                      + "(picture has 2 lines of text)")
+            }
         }
     }
 }
