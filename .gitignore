@@ -14,6 +14,7 @@ models/
 *.mov
 *.avi
 *.mkv
+eval/figures/
 
 # --- Python ---
 __pycache__/
