@@ -66,6 +66,9 @@ final class FrameSink {
     private var startTime: CFTimeInterval = 0
     private var wantPreview = false
     private var count = 0
+    /// Skip frames while more than this is waiting to be sent (about half a second of video),
+    /// so a slow network never builds up a long delay. Set by DirectStreamer with the bitrate.
+    private var maxQueuedBytes = DirectStreamer.bitRate / 8 / 2
     /// Guests left clear in the latest frame (for the "guest shown" note under the preview).
     private(set) var lastGuestsShown = 0
 
@@ -76,12 +79,13 @@ final class FrameSink {
     }
 
     func setPreview(_ on: Bool) { lock.lock(); wantPreview = on; lock.unlock() }
+    func setMaxQueued(_ bytes: Int) { lock.lock(); maxQueuedBytes = bytes; lock.unlock() }
 
     func handle(_ image: CIImage) {
         guard let pixels = image.pixelBuffer else { return }
         lock.lock()
         let stream = streamEncoder, original = originalEncoder, publisher = publisher
-        let start = startTime, preview = wantPreview
+        let start = startTime, preview = wantPreview, maxQueued = maxQueuedBytes
         lock.unlock()
         let ms = UInt32(max(0, (CACurrentMediaTime() - start) * 1000))
 
@@ -90,9 +94,9 @@ final class FrameSink {
         guard let out = blur.process(pixels) else { return }
         lastGuestsShown = out.guestsShown
         if let stream {
-            // Slow network: more than ~2 s of video still waiting to go out. Skip this frame
+            // Slow network: more than ~0.5 s of video still waiting to go out. Skip this frame
             // instead of queueing it, so viewers never fall further behind.
-            if let publisher, publisher.pendingBytes > 750_000 { onSkipped?() } else { stream.encode(out.buffer, timestampMs: ms) }
+            if let publisher, publisher.pendingBytes > maxQueued { onSkipped?() } else { stream.encode(out.buffer, timestampMs: ms) }
         }
         count += 1
         if preview && count % 2 == 0, let picture = blur.picture(out.image) { onPreview?(picture) }   // ~15 fps preview
@@ -138,6 +142,13 @@ final class DirectStreamer: ObservableObject {
     /// Landscape 16:9, the usual shape for Twitch (both cameras; see FrameSources.swift).
     static let width = Int32(PhoneCameraSource.outputWidth), height = Int32(PhoneCameraSource.outputHeight)
     static let fps = 30, bitRate = 2_500_000
+    /// The lowest the bitrate goes on a slow network (still watchable at 1280 x 720).
+    static let minBitRate = 800_000
+    /// The stream's bitrate right now: lowered when the network can't keep up, raised again when it can.
+    private var bitRate = DirectStreamer.bitRate
+    private var lastSkipped = 0, calmSeconds = 0
+    /// Time from a camera frame to it being handed to the network (ms), for the delay readout.
+    private let delays = DelayMeter()
     private var streamEncoder: H264Encoder?
     private var originalEncoder: H264Encoder?
     private var publisher: RTMPPublisher?
@@ -261,8 +272,14 @@ final class DirectStreamer: ObservableObject {
         let stamp = Date()
         let blurredRecorder = saveCopy ? StreamRecorder(url: RecordingFiles.newFile(kind: "blurred", date: stamp)) : nil
         let originalRecorder = saveCopy ? StreamRecorder(url: RecordingFiles.newFile(kind: "original", date: stamp)) : nil
-        let stream = makeEncoder { [weak self, weak publisher] frame in
-            publisher?.send(frame)
+        bitRate = Self.bitRate; lastSkipped = 0; calmSeconds = 0
+        sink.setMaxQueued(bitRate / 8 / 2)
+        _ = delays.take()
+        let streamStart = CACurrentMediaTime()   // frame times count from here (passed to begin)
+        let delays = self.delays
+        let stream = makeEncoder(lowLatency: true) { [weak self, weak publisher] frame in
+            let captured = streamStart + Double(frame.timestampMs) / 1000
+            publisher?.send(frame) { delays.add((CACurrentMediaTime() - captured) * 1000) }
             blurredRecorder?.append(frame)
             Task { @MainActor in self?.sent += 1; self?.bytes += frame.data.count }
         }
@@ -270,7 +287,7 @@ final class DirectStreamer: ObservableObject {
         self.publisher = publisher
         self.blurredRecorder = blurredRecorder
         self.originalRecorder = originalRecorder
-        begin(stream: stream, original: original, publisher: publisher)
+        begin(stream: stream, original: original, publisher: publisher, start: streamStart)
         print("[GlassGuard] direct: publishing (blurred on the phone)")
     }
 
@@ -295,16 +312,17 @@ final class DirectStreamer: ObservableObject {
 
     // MARK: - Shared start / stop
 
-    private func makeEncoder(_ onFrame: @escaping (H264Encoder.Frame) -> Void) -> H264Encoder {
-        let encoder = H264Encoder(width: Self.width, height: Self.height, fps: Self.fps, bitRate: Self.bitRate)
+    private func makeEncoder(lowLatency: Bool = false, _ onFrame: @escaping (H264Encoder.Frame) -> Void) -> H264Encoder {
+        let encoder = H264Encoder(width: Self.width, height: Self.height, fps: Self.fps, bitRate: Self.bitRate, lowLatency: lowLatency)
         encoder.onFrame = onFrame
         return encoder
     }
 
-    private func begin(stream: H264Encoder?, original: H264Encoder?, publisher: RTMPPublisher?) {
+    private func begin(stream: H264Encoder?, original: H264Encoder?, publisher: RTMPPublisher?,
+                       start: CFTimeInterval = CACurrentMediaTime()) {
         streamEncoder = stream
         originalEncoder = original
-        startTime = CACurrentMediaTime()
+        startTime = start
         sent = 0; skipped = 0; bytes = 0
         flippedDuringSession = false
         sink.blur.resetStats()
@@ -362,13 +380,49 @@ final class DirectStreamer: ObservableObject {
         case .test: label = selfTestName != nil ? "Self-test" : "Private test (nobody can watch)"
         case .live: label = selfTestName != nil ? "Self-test" : "LIVE on Twitch"
         }
+        let delay = delays.take()
+        if mode != .recordOnly { adaptBitRate() }
         detail = String(format: "%@ · %.0f fps · %.0f kbit/s", label, fps, kbps)
+            + (mode != .recordOnly && delay.count > 0 ? " · phone delay \(Int(delay.p50)) ms" : "")
             + (mode != .recordOnly ? " · \(skipped) skipped" : "")
             + (mode != .recordOnly && saveCopy ? " · saving a copy" : "")
-        if Int(seconds) % 5 == 0 {
-            print("[GlassGuard] direct: \(detail) | blur p50 \(Int(b.p50)) ms, p95 \(Int(b.p95)) ms, "
-                  + "\(b.frames) frames, \(b.failClosed) fully blurred, faces found in \(b.withFaces), text in \(b.withText), guest shown in \(b.withGuests)")
+        if Int(seconds) % 5 == 0 || logDelays {
+            let enc = streamEncoder?.takeTimes() ?? (p50: 0, p95: 0)
+            let encMode = streamEncoder?.lowLatency == true ? "low-latency" : "normal"
+            let queuedKB = (publisher?.pendingBytes ?? 0) / 1000
+            let delayText = "phone delay p50 \(Int(delay.p50)) ms p95 \(Int(delay.p95)) ms"
+            let encText = "(encoder \(Int(enc.p50))/\(Int(enc.p95)) ms, \(encMode)), target \(bitRate / 1000) kbit/s, queued \(queuedKB) KB"
+            let blurText = "blur p50 \(Int(b.p50)) ms, p95 \(Int(b.p95)) ms, \(b.frames) frames, \(b.failClosed) fully blurred, "
+                + "faces found in \(b.withFaces), text in \(b.withText), guest shown in \(b.withGuests)"
+            print("[GlassGuard] direct: \(detail) | \(delayText) \(encText) | \(blurText)")
         }
+    }
+
+    /// Logs the delay line every second (developer delay check).
+    var logDelays = false
+
+    /// Once a second: if frames had to be skipped or the send queue is filling up, the network
+    /// can't keep up, so lower the bitrate (by 30%, down to 0.8 Mbit/s) rather than let a delay
+    /// build. After 5 calm seconds, raise it again by 10% up to the normal 2.5 Mbit/s.
+    private func adaptBitRate() {
+        guard let streamEncoder else { return }
+        let newSkips = skipped - lastSkipped
+        lastSkipped = skipped
+        let queued = publisher?.pendingBytes ?? 0
+        var target = bitRate
+        if newSkips > 0 || queued > bitRate / 8 / 4 {
+            calmSeconds = 0
+            target = max(Self.minBitRate, bitRate * 7 / 10)
+        } else {
+            calmSeconds += 1
+            if calmSeconds >= 5 && bitRate < Self.bitRate { target = min(Self.bitRate, bitRate * 11 / 10); calmSeconds = 0 }
+        }
+        guard target != bitRate else { return }
+        print("[GlassGuard] direct: network \(target < bitRate ? "slow" : "ok again") (\(newSkips) skipped, \(queued / 1000) KB queued): "
+              + "bitrate \(bitRate / 1000) -> \(target / 1000) kbit/s")
+        bitRate = target
+        streamEncoder.setBitRate(target)
+        sink.setMaxQueued(target / 8 / 2)
     }
 
     // MARK: - Developer tests
@@ -424,5 +478,17 @@ final class DirectStreamer: ObservableObject {
                       + "(picture has 2 lines of text)")
             }
         }
+    }
+}
+
+/// Collects per-frame delays (ms) from any thread; the stats line reads and clears them each second.
+final class DelayMeter {
+    private let lock = NSLock()
+    private var values: [Double] = []
+    func add(_ ms: Double) { lock.lock(); values.append(ms); lock.unlock() }
+    func take() -> (p50: Double, p95: Double, count: Int) {
+        lock.lock(); let sorted = values.sorted(); values = []; lock.unlock()
+        func pct(_ p: Double) -> Double { sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))] }
+        return (pct(0.5), pct(0.95), sorted.count)
     }
 }

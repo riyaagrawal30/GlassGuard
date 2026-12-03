@@ -59,7 +59,10 @@ final class RTMPPublisher {
         app = parts.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         parts.path = "/" + app
         tcUrl = parts.string ?? url
-        let params = tls ? NWParameters(tls: NWProtocolTLS.Options(), tcp: NWProtocolTCP.Options()) : NWParameters.tcp
+        // Send small packets right away instead of waiting to bundle them (TCP "no delay").
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = tls ? NWParameters(tls: NWProtocolTLS.Options(), tcp: tcp) : NWParameters(tls: nil, tcp: tcp)
         connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: params)
         target = "\(scheme)://\(host):\(port) app=\(app)"
     }
@@ -125,7 +128,8 @@ final class RTMPPublisher {
 
     // MARK: - Video
 
-    func send(_ frame: H264Encoder.Frame) {
+    /// `onSent` runs once the frame has been handed to the network (to measure the delay).
+    func send(_ frame: H264Encoder.Frame, onSent: (() -> Void)? = nil) {
         if frame.isKeyframe, let sps = frame.sps, let pps = frame.pps, sentHeaderFor != sps + pps {
             // AVC decoder configuration record: tells the viewer's decoder how to read the frames.
             var record = Data([1, sps[1], sps[2], sps[3], 0xFF, 0xE1])
@@ -137,7 +141,7 @@ final class RTMPPublisher {
         }
         guard sentHeaderFor != nil else { return }   // can't send frames before the setup
         let tag = Data([frame.isKeyframe ? 0x17 : 0x27, 1, 0, 0, 0])   // H.264, frame type, "NAL units", no reordering
-        writeMessage(csid: 6, type: 9, streamID: streamID, timestamp: frame.timestampMs, payload: tag + frame.data)
+        writeMessage(csid: 6, type: 9, streamID: streamID, timestamp: frame.timestampMs, payload: tag + frame.data, onSent: onSent)
     }
 
     func close() {
@@ -153,7 +157,8 @@ final class RTMPPublisher {
     }
 
     /// One RTMP message, cut into chunks: a full header first, then 1-byte "continued" headers.
-    private func writeMessage(csid: UInt8, type: UInt8, streamID: UInt32, timestamp: UInt32, payload: Data) {
+    private func writeMessage(csid: UInt8, type: UInt8, streamID: UInt32, timestamp: UInt32, payload: Data,
+                              onSent: (() -> Void)? = nil) {
         writeLock.lock(); defer { writeLock.unlock() }
         let extended = timestamp >= 0xFFFFFF
         var out = Data([csid & 0x3F])
@@ -172,14 +177,15 @@ final class RTMPPublisher {
             out.append(payload[payload.startIndex + offset ..< payload.startIndex + offset + n])
             offset += n
         }
-        send(out)
+        send(out, onSent: onSent)
     }
 
-    private func send(_ data: Data) {
+    private func send(_ data: Data, onSent: (() -> Void)? = nil) {
         countLock.lock(); pending += data.count; countLock.unlock()
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.countLock.lock(); self.pending -= data.count; self.countLock.unlock()
+            if error == nil { onSent?() }
             if let error { self.reportClosed("sending failed: \(error.localizedDescription)") }
         })
     }

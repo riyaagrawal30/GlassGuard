@@ -4,8 +4,14 @@
 // them to Apple's VideoToolbox, which uses the phone's video chip to squeeze them into
 // H.264, the format Twitch and Kick expect, at about 2.5 Mbit/s. Settings match what the
 // platforms ask for: a keyframe every 2 seconds, no B-frames (frames are never reordered).
+//
+// Low delay (the stream encoder): Apple's low-latency mode hands each frame out as soon as it's
+// compressed instead of holding a few back to plan the bitrate. The bitrate can be changed
+// mid-stream (DirectStreamer lowers it when the network can't keep up). Saved copies use the
+// normal mode, which looks slightly better.
 
 import CoreMedia
+import QuartzCore
 import VideoToolbox
 
 final class H264Encoder {
@@ -24,29 +30,59 @@ final class H264Encoder {
     private let width: Int32
     private let height: Int32
 
-    init(width: Int32 = 1280, height: Int32 = 720, fps: Int = 30, bitRate: Int = 2_500_000) {
+    /// True if Apple's low-latency mode is on (it can be refused on some devices).
+    private(set) var lowLatency = false
+    private let timesLock = NSLock()
+    private var times: [Double] = []   // ms from handing a frame in to getting it back compressed
+
+    init(width: Int32 = 1280, height: Int32 = 720, fps: Int = 30, bitRate: Int = 2_500_000, lowLatency: Bool = false) {
         self.width = width
         self.height = height
-        var made: VTCompressionSession?
-        let status = VTCompressionSessionCreate(
-            allocator: nil, width: width, height: height, codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
-            outputCallback: nil, refcon: nil, compressionSessionOut: &made)
-        guard status == noErr, let session = made else {
-            print("[GlassGuard] encoder: could not start (\(status))")
-            return
+        func create(_ spec: CFDictionary?) -> VTCompressionSession? {
+            var made: VTCompressionSession?
+            let status = VTCompressionSessionCreate(
+                allocator: nil, width: width, height: height, codecType: kCMVideoCodecType_H264,
+                encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
+                outputCallback: nil, refcon: nil, compressionSessionOut: &made)
+            if status != noErr { print("[GlassGuard] encoder: could not start (\(status))\(spec == nil ? "" : " in low-latency mode")") }
+            return made
         }
-        let set = { (key: CFString, value: CFTypeRef) in VTSessionSetProperty(session, key: key, value: value) }
-        set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
-        set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel)
-        set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)   // no B-frames
-        set(kVTCompressionPropertyKey_AverageBitRate, bitRate as CFNumber)
-        // Hard cap at 1.5x the average per second, so the stream stays close to constant bitrate.
-        set(kVTCompressionPropertyKey_DataRateLimits, [bitRate * 3 / 2 / 8, 1] as CFArray)
-        set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 2 as CFNumber)
-        set(kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
+        var made: VTCompressionSession?
+        if lowLatency {
+            made = create([kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue] as CFDictionary)
+            self.lowLatency = made != nil
+        }
+        if made == nil { made = create(nil) }
+        guard let session = made else { return }
+        let set = { (key: CFString, value: CFTypeRef) -> OSStatus in VTSessionSetProperty(session, key: key, value: value) }
+        _ = set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+        // Low-latency mode works with the "constrained" profiles (no B-frames by design); Twitch accepts High.
+        if !(self.lowLatency && set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel) == noErr) {
+            _ = set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel)
+        }
+        _ = set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)   // no B-frames
+        if self.lowLatency { _ = set(kVTCompressionPropertyKey_MaxFrameDelayCount, 0 as CFNumber) }   // hold nothing back
+        _ = set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 2 as CFNumber)
+        _ = set(kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
         VTCompressionSessionPrepareToEncodeFrames(session)
         self.session = session
+        setBitRate(bitRate)
+        print("[GlassGuard] encoder: \(self.lowLatency ? "low-latency mode" : "normal mode"), \(bitRate / 1000) kbit/s")
+    }
+
+    /// Change the bitrate, also mid-stream (used when the network can't keep up).
+    func setBitRate(_ bitRate: Int) {
+        guard let session else { return }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitRate as CFNumber)
+        // Hard cap at 1.5x the average per second, so the stream stays close to constant bitrate.
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [bitRate * 3 / 2 / 8, 1] as CFArray)
+    }
+
+    /// Median and slowest-5% time the encoder took per frame (ms) since the last call.
+    func takeTimes() -> (p50: Double, p95: Double) {
+        timesLock.lock(); let sorted = times.sorted(); times = []; timesLock.unlock()
+        func pct(_ p: Double) -> Double { sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))] }
+        return (pct(0.5), pct(0.95))
     }
 
     deinit { invalidate() }
@@ -62,10 +98,12 @@ final class H264Encoder {
     func encode(_ pixels: CVPixelBuffer, timestampMs: UInt32) {
         guard let session else { return }
         let pts = CMTime(value: CMTimeValue(timestampMs), timescale: 1000)
+        let handedIn = CACurrentMediaTime()
         VTCompressionSessionEncodeFrame(session, imageBuffer: pixels, presentationTimeStamp: pts,
                                         duration: .invalid, frameProperties: nil, infoFlagsOut: nil) {
             [weak self] status, _, sample in
             guard status == noErr, let sample, let self else { return }
+            self.timesLock.lock(); self.times.append((CACurrentMediaTime() - handedIn) * 1000); self.timesLock.unlock()
             self.deliver(sample, timestampMs: timestampMs)
         }
     }

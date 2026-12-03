@@ -36,6 +36,25 @@ The stream goes to `rtmps://live.twitch.tv:443/app`. That's encrypted, so the ke
 
 If anything fails, the reason is written under the preview.
 
+## Stream delay (how far behind viewers are)
+
+**The phone's part is now about 16 ms.** That's measured from a camera frame to it being handed to the network, in a 30-second private Twitch test on an iPhone 18 Pro: 15–18 ms typical, 19–21 ms at the slow end, encoder 6–7 ms, 29 fps, nothing queued or skipped. What keeps it low:
+- **Low-latency encoder:** Apple's low-latency mode (`EnableLowLatencyRateControl`) hands each frame out as soon as it's compressed, with no frames held back (`MaxFrameDelayCount 0`) and no B-frames. Saved copies use the normal mode.
+- **No packet bundling:** TCP "no delay" is on, so small packets go out immediately.
+- **Short send queue:** frames are skipped (not queued) once about **0.5 s** of video is waiting to send. It was ~2.4 s before, which on a slow network let a 2-second delay build up.
+- **Adaptive bitrate:** when frames are skipped or the queue fills, the bitrate drops 30% (down to 0.8 Mbit/s). After 5 calm seconds it climbs back 10% at a time to 2.5 Mbit/s.
+- **On screen:** the status line under the controls shows **phone delay N ms** while streaming.
+
+**The rest is Twitch: about 2–3 s in Low latency mode, 5–10 s in Normal.** Twitch re-processes the stream, then viewers' players buffer it. The app can't change that part, but two settings keep it short:
+1. **Your channel:** dashboard.twitch.tv → Settings → Stream → **Latency mode: Low latency**. If it's set to Normal, expect 5–10 s.
+2. **Viewers:** in the Twitch player, ⚙︎ → Advanced → **Low Latency** must be on (the default). A viewer who pauses stays behind until they refresh.
+
+**Measuring the total yourself:**
+1. Go live.
+2. On the laptop, open a clock showing milliseconds (for example time.is) next to your channel's Twitch page.
+3. Point the phone at the clock.
+4. Take a screenshot of the laptop screen. The difference between the real clock and the clock inside the stream is the total delay.
+
 ## Blurring on the phone
 
 `PhoneBlur.swift` is the phone's version of `pipeline/pipeline.py`:
@@ -124,10 +143,10 @@ With **Save a copy** on:
 | `HideAndGuests.swift` | The Hide buttons and the guest face scan (3 pictures → faceprints), with guests kept in memory only. |
 | `GuestRecognition.swift` | Guest recognition: lines up each face and turns it into a faceprint with SFace (Core ML), then compares it with the guests'. |
 | `SFace.mlpackage` (not in git) | The face-recognition model, made by `ios/tools/make_face_model.py`. |
-| `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Skips frames (instead of queueing them) on a slow network. |
+| `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Keeps the delay low: skips frames once ~0.5 s is queued, lowers the bitrate on a slow network, measures the phone delay. |
 | `FrameSources.swift` | The phone camera, back or front. `flip()` swaps cameras mid-stream. Every frame leaves as **landscape 1280×720** (16:9), upright, level and not mirrored. **Both cameras** follow how you hold the phone (Apple's RotationCoordinator gives each camera its *own* correct angle; the front camera needs a different one from the back camera). Both capture their **full 4:3 picture (1920×1440)**. Held upright, that's 1440 wide and the middle 16:9 strip is used (a third wider than a 16:9 mode). Held sideways, the full width is used. |
-| `H264Encoder.swift` | The iPhone's hardware video encoder (VideoToolbox): H.264, 30 fps, 2.5 Mbit/s, a keyframe every 2 s. |
-| `RTMPPublisher.swift` | A minimal RTMP/RTMPS client, the protocol OBS uses, written on Apple's networking. |
+| `H264Encoder.swift` | The iPhone's hardware video encoder (VideoToolbox): H.264, 30 fps, 2.5 Mbit/s, a keyframe every 2 s. Low-latency mode for the stream, and the bitrate can change mid-stream. |
+| `RTMPPublisher.swift` | A minimal RTMP/RTMPS client, the protocol OBS uses, written on Apple's networking. TCP "no delay" on. |
 | `Recordings.swift` | Saving copies (`StreamRecorder`), the Recordings tab, and the 14-day clean-up. |
 | `LaptopController.swift` | Laptop webcam source: finds the laptop, turns its camera, recording and stream on and off, shows its blurred preview. |
 | `ServerFinder.swift`, `Connections.swift` | Find the laptop on the Wi-Fi (Bonjour), check its certificate fingerprint, and receive its preview. |
@@ -172,6 +191,7 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 |---|---|
 | `-glassguard-direct-selftest rtmp://<mac>:1935/live selftest` | Phone camera → a test receiver on the Mac, e.g. `ffmpeg -listen 1 -i rtmp://[::]:1935/live/selftest -f null -` |
 | `-glassguard-twitch-test` | Phone camera → Twitch in Test mode, with the key saved on the phone |
+| `-glassguard-log-delays` | Log the phone-delay / encoder / bitrate / queue line every second instead of every 5 s |
 | `-glassguard-laptop-test` | The laptop's moving **test picture** (not its camera) → Twitch in Test mode |
 | `-glassguard-blur-selftest` | Runs the phone blur on a picture with known text and logs what it found |
 | `-glassguard-record-only` | Record only with a test session log (use with `-glassguard-stop-after <s>`) |

@@ -404,6 +404,7 @@ struct StreamView: View {
     //   -glassguard-direct-selftest <rtmp url> <name>   phone camera -> a test receiver on the Mac
     //   -glassguard-twitch-test [url]                   phone camera -> Twitch, PRIVATE test, saved key
     //   -glassguard-laptop-test                         laptop's moving TEST picture -> Twitch, private test
+    //   -glassguard-log-delays                          log the phone delay / bitrate line every second
     //   -glassguard-midstream-scan                      PRIVATE Twitch test on the front camera; after 6 s scans
     //                                                   whoever faces it as a guest mid-stream, logs, stops at 30 s
     //   -glassguard-faceid-check [s]                    scan whoever faces the front camera as a guest, then
@@ -416,6 +417,7 @@ struct StreamView: View {
             args.firstIndex(of: flag).flatMap { args.count > $0 + 1 ? args[$0 + 1] : nil }
         }
         let record = args.contains("-glassguard-record")
+        direct.logDelays = args.contains("-glassguard-log-delays")   // delay line every second, not every 5 s
         let flipAfter = value("-glassguard-flip-after").flatMap(Double.init)
         let stopAfter = value("-glassguard-stop-after").flatMap(Double.init)
 
