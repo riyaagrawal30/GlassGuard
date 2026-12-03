@@ -164,87 +164,205 @@ final class RecordingsStore: ObservableObject {
     }
 }
 
+/// Presentation metadata from the recorder's timestamp and version suffix.
+private struct RecordingVersion: Identifiable {
+    let item: Recording
+    let sessionID: String
+    let isProtected: Bool
+    let isDeveloperTest: Bool
+
+    init(_ item: Recording) {
+        self.item = item
+        let filename = item.url.deletingPathExtension().lastPathComponent
+        let pattern = #"^(GlassGuard \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2})[ _-]+(.+)$"#
+        if let match = filename.range(of: pattern, options: .regularExpression) {
+            let stem = String(filename[match].prefix(30))
+            let suffix = filename.dropFirst(stem.count)
+            let words = suffix.lowercased().split(whereSeparator: { !$0.isLetter })
+            isProtected = words.contains("blurred") || words.contains("protected")
+            isDeveloperTest = words.contains("selftest") || words.contains("devtest")
+                || words.contains("developer") && words.contains("test")
+                || words.contains("dev") && words.contains("test")
+            let knownVersion = isProtected || words.contains("original") || words.contains("raw")
+            sessionID = knownVersion ? stem : item.url.path
+        } else {
+            sessionID = item.url.path
+            isProtected = false
+            isDeveloperTest = false
+        }
+    }
+
+    var id: URL { item.id }
+    var title: String { isProtected ? "Protected" : "Original" }
+    var icon: String { isProtected ? "checkmark.shield" : "film" }
+}
+
+private struct RecordingSession: Identifiable {
+    let id: String
+    let versions: [RecordingVersion]
+
+    var created: Date { versions.map(\.item.created).min() ?? .distantPast }
+
+    var duration: String {
+        let seconds = versions.compactMap(\.item.seconds).filter { $0.isFinite && $0 >= 0 }.max()
+        guard let seconds else { return "Duration unavailable" }
+        return Duration.seconds(seconds).formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+
+    static func group(_ versions: [RecordingVersion]) -> [Self] {
+        Dictionary(grouping: versions, by: \.sessionID).map { id, versions in
+            Self(id: id, versions: versions.sorted {
+                if $0.isProtected != $1.isProtected { return $0.isProtected }
+                return $0.item.url.path < $1.item.url.path
+            })
+        }.sorted { ($0.created, $0.id) > ($1.created, $1.id) }
+    }
+}
+
 struct RecordingsView: View {
     @EnvironmentObject var store: RecordingsStore
+    @State private var source: Source = .phone
+    @State private var showDeveloperTests = false
+    @State private var pendingDelete: RecordingVersion?
+    @State private var pendingSessionDelete: DataSessionItem?
     @State private var shareURL: URL?
 
+    private enum Source: String, CaseIterable {
+        case phone = "iPhone"
+        case laptop = "Laptop"
+    }
+
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    if store.items.isEmpty {
-                        Text("Nothing saved yet. Turn on \"Save a copy\" in the Stream tab before you go live.")
-                            .foregroundStyle(.secondary)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                Text("Recordings").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Text("Manage and export your saved streams.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    ForEach(Source.allCases, id: \.self) { option in
+                        Button(option.rawValue) { source = option }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(source == option ? GlassGuardPalette.text : Color.secondary)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(source == option ? GlassGuardPalette.surface : Color.clear, in: Capsule())
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(source == option ? .isSelected : [])
                     }
-                    ForEach(store.items) { item in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.created.formatted(date: .abbreviated, time: .shortened)).font(.headline)
-                                Text(details(item)).font(.footnote).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            // Save to Photos or Files, AirDrop to a computer, or open in an editing app.
-                            ShareLink(item: item.url) { Image(systemName: "square.and.arrow.down").font(.title3) }
-                        }
-                        .swipeActions {
-                            Button("Delete", role: .destructive) { store.delete(item) }
-                        }
-                    }
-                } header: {
-                    Text("Stream copies on this iPhone")
-                } footer: {
-                    Text("With \"Save a copy\" on, each phone stream is saved twice: Blurred (what viewers saw) and Original "
-                         + "(for re-editing). Tap ↓ to save to Photos or Files or AirDrop to an editor. Swipe left to delete. "
-                         + "Deleted automatically after \(RecordingFiles.keepDays) days.")
                 }
-                Section {
-                    if store.sessions.isEmpty {
-                        Text("No sessions yet. Choose \"Record only\" in the Stream tab to record training data.")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(store.sessions) { session in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(session.log?.place ?? session.dir.lastPathComponent).font(.headline)
-                                Text(sessionDetails(session)).font(.footnote).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button {
-                                shareURL = DataSessions.zip(session.dir)   // clip.mp4 + session.json in one .zip
-                            } label: { Image(systemName: "square.and.arrow.up").font(.title3) }
-                            .buttonStyle(.borderless)
-                        }
-                        .swipeActions { Button("Delete", role: .destructive) { store.delete(session) } }
-                    }
-                } header: {
-                    Text("Data collection (Record only)")
-                } footer: {
-                    Text("Each session is clip.mp4 (original video) + session.json (date, place, wearer, who appears, consent). "
-                         + "Tap ↑ to export a .zip and unzip it into data/raw/ on the laptop or the team Drive. "
-                         + "Deleted from the phone after \(RecordingFiles.keepDays) days, so export soon.")
+                if source == .phone {
+                    phoneLibrary
+                    dataLibrary
+                } else {
+                    laptopLibrary
                 }
-                Section {
-                    Text("Laptop webcam streams are saved on the laptop, both blurred and original. Download them from "
-                         + "the dashboard's Recordings tab on that computer.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                } header: {
-                    Text("On the laptop")
+                Label("Automatically deleted after \(RecordingFiles.keepDays) days.", systemImage: "clock")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(GlassGuardPalette.text)
+        .background(GlassGuardPalette.background.ignoresSafeArea())
+        .onAppear { store.refresh() }
+        .refreshable { store.refresh() }
+        .sheet(item: Binding(get: { shareURL.map(ShareItem.init) }, set: { shareURL = $0?.url })) { item in
+            ShareSheet(items: [item.url])
+        }
+        .alert("Delete data session?", isPresented: Binding(
+            get: { pendingSessionDelete != nil },
+            set: { if !$0 { pendingSessionDelete = nil } }
+        ), presenting: pendingSessionDelete) { session in
+            Button("Delete session", role: .destructive) { store.delete(session) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This removes the original clip and its session log from this iPhone.")
+        }
+        .alert("Delete recording?", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        ), presenting: pendingDelete) { version in
+            Button("Delete \(version.title)", role: .destructive) { store.delete(version.item) }
+            Button("Cancel", role: .cancel) {}
+        } message: { version in
+            Text("This removes the \(version.title.lowercased()) version from this iPhone.")
+        }
+    }
+
+    private var phoneLibrary: some View {
+        let versions = store.items.map(RecordingVersion.init)
+        let sessions = RecordingSession.group(versions.filter { !$0.isDeveloperTest })
+        let tests = RecordingSession.group(versions.filter(\.isDeveloperTest))
+        return VStack(alignment: .leading, spacing: 10) {
+            if sessions.isEmpty {
+                VStack(alignment: .leading, spacing: 18) {
+                    libraryIntro(icon: "iphone", title: "iPhone recordings",
+                                 detail: "Your saved iPhone streams will appear here.")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Save your next stream").font(.headline)
+                        Text("In Stream settings, turn on Save a copy before you start streaming.")
+                            .font(.subheadline)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+                }
+            } else {
+                HStack {
+                    Text("Recent streams").font(.headline).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Text("Newest first").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(sessions) { session in
+                    RecordingSessionCard(session: session) { pendingDelete = $0 }
                 }
             }
-            .navigationTitle("Recordings")
-            .onAppear { store.refresh() }
-            .refreshable { store.refresh() }
-            .sheet(item: Binding(get: { shareURL.map(ShareItem.init) }, set: { shareURL = $0?.url })) { item in
-                ShareSheet(items: [item.url])
+            if !tests.isEmpty {
+                DisclosureGroup("Developer tests (\(tests.count))", isExpanded: $showDeveloperTests) {
+                    VStack(spacing: 10) {
+                        ForEach(tests) { session in
+                            RecordingSessionCard(session: session) { pendingDelete = $0 }
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .padding(12)
+                .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 14))
             }
         }
     }
 
-    private func details(_ item: Recording) -> String {
-        let length = item.seconds.map { String(format: "%d:%02d", Int($0) / 60, Int($0) % 60) } ?? "…"
-        let size = ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file)
-        let kind = item.url.lastPathComponent.contains("blurred") ? "Blurred" : "Original"
-        return "\(kind) · \(length) · \(size) · deleted in \(item.daysLeft) day\(item.daysLeft == 1 ? "" : "s")"
+    private var dataLibrary: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Data collection").font(.headline).accessibilityAddTraits(.isHeader)
+            if store.sessions.isEmpty {
+                Text("Choose Record only in the Stream tab to capture training data.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(store.sessions) { session in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(session.log?.place ?? session.dir.lastPathComponent).font(.subheadline.weight(.semibold))
+                        Text(sessionDetails(session)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { shareURL = DataSessions.zip(session.dir) } label: {
+                        Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Export session ZIP")
+                    Button(role: .destructive) { pendingSessionDelete = session } label: {
+                        Image(systemName: "trash").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Delete session")
+                }
+                .buttonStyle(.plain)
+                .padding(10)
+                .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
     }
 
     private func sessionDetails(_ s: DataSessionItem) -> String {
@@ -252,6 +370,115 @@ struct RecordingsView: View {
         let size = ByteCountFormatter.string(fromByteCount: Int64(s.bytes), countStyle: .file)
         let who = s.log.map { "\($0.wearer)" + ($0.people_in_clip.isEmpty ? "" : " · with \($0.people_in_clip.joined(separator: ", "))") } ?? ""
         return "\(s.log?.date ?? "") · \(who) · \(length) · \(size) · deleted in \(s.daysLeft) d"
+    }
+
+    private func libraryIntro(icon: String, title: String, detail: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.title)
+                .foregroundStyle(GlassGuardPalette.purple)
+                .frame(width: 68, height: 68)
+                .background(GlassGuardPalette.purple.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+                .accessibilityHidden(true)
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            Text(detail)
+                .font(.subheadline).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 16)
+    }
+
+    private var laptopLibrary: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            libraryIntro(icon: "laptopcomputer", title: "Laptop recordings",
+                         detail: "Streams captured on your laptop are stored on that computer.")
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Access your recordings").font(.headline)
+                Text("Open Recordings in the GlassGuard desktop dashboard to view and export either version.")
+                    .font(.subheadline)
+                Divider()
+                Label {
+                    Text("Protected recording")
+                } icon: {
+                    Image(systemName: "checkmark.shield").foregroundStyle(GlassGuardPalette.protected)
+                }
+                Label("Original recording", systemImage: "film")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+}
+
+private struct RecordingSessionCard: View {
+    let session: RecordingSession
+    let onDelete: (RecordingVersion) -> Void
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "video")
+                        .foregroundStyle(GlassGuardPalette.purple)
+                        .frame(width: 44, height: 44)
+                        .background(GlassGuardPalette.purple.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(session.created.formatted(.dateTime.month(.wide).day().hour().minute()))
+                            .font(.subheadline.weight(.semibold))
+                        Text("\(session.duration) · \(session.versions.map(\.title).joined(separator: " / "))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+
+            if expanded {
+                ForEach(session.versions) { version in
+                    Divider()
+                    versionRow(version)
+                }
+            }
+        }
+        .padding(12)
+        .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func versionRow(_ version: RecordingVersion) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: version.icon)
+                .foregroundStyle(version.isProtected ? GlassGuardPalette.protected : Color.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(version.title).font(.subheadline)
+                Text((version.isProtected ? "Blurred" : "Unblurred") + " · "
+                     + ByteCountFormatter.string(fromByteCount: Int64(version.item.bytes), countStyle: .file))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            ShareLink(item: version.item.url) {
+                Image(systemName: "square.and.arrow.down")
+                    .frame(width: 44, height: 44)
+                    .background(GlassGuardPalette.purple.opacity(0.16), in: RoundedRectangle(cornerRadius: 9))
+            }
+            .accessibilityLabel("Export \(version.title)")
+            Button(role: .destructive) { onDelete(version) } label: {
+                Image(systemName: "trash").frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Delete \(version.title)")
+        }
     }
 }
 

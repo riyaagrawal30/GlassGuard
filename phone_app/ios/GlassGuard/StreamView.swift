@@ -16,6 +16,14 @@
 
 import SwiftUI
 
+enum GlassGuardPalette {
+    static let background = Color(red: 16/255, green: 17/255, blue: 22/255)
+    static let surface = Color(red: 32/255, green: 33/255, blue: 41/255)
+    static let purple = Color(red: 124/255, green: 58/255, blue: 237/255)
+    static let protected = Color(red: 74/255, green: 222/255, blue: 128/255)
+    static let text = Color(red: 244/255, green: 244/255, blue: 245/255)
+}
+
 enum StreamSource: String, CaseIterable, Identifiable {
     case phone = "Phone"
     case glasses = "Meta glasses"
@@ -39,19 +47,46 @@ struct StreamView: View {
     private var busy: Bool { direct.state.isBusy || laptop.state.isBusy }
     private var state: DirectState { source == .laptop ? laptop.state : (source == .glasses ? .idle : direct.state) }
 
-    var body: some View {
-        VStack(spacing: 10) {
-            header
-            Picker("Stream from", selection: $source) {
-                ForEach(StreamSource.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .disabled(busy || scanning)   // stop the stream before switching source
+    private var statusDetail: String {
+        if case let .failed(message) = state { return message }
+        return source == .laptop ? laptop.detail : (source == .glasses ? "" : direct.detail)
+    }
 
-            preview
+    var body: some View {
+        VStack(spacing: 8) {
+            header
+            HStack {
+                protectionStatus
+                Spacer()
+                Text(busy ? (direct.testMode ? "Private test" : state.label) : "Preview mode")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Menu {
+                Picker("Camera source", selection: $source) {
+                    ForEach(StreamSource.allCases) { option in
+                        Text(option == .phone ? "iPhone camera" : option.rawValue).tag(option)
+                    }
+                }
+            } label: {
+                HStack {
+                    Label(source == .phone ? "iPhone camera" : source.rawValue,
+                          systemImage: source == .phone ? "iphone" : source == .glasses ? "eyeglasses" : "laptopcomputer")
+                    Spacer()
+                    Image(systemName: "chevron.down").font(.caption)
+                }
+                .font(.subheadline)
+                .foregroundStyle(GlassGuardPalette.text)
+                .padding(12)
+                .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 9))
+            }
+            .accessibilityLabel("Camera source: " + (source == .phone ? "iPhone camera" : source.rawValue))
+            .disabled(busy || scanning)
+
+            Color.black
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black)
+                .overlay { preview }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
+                .layoutPriority(-1)
 
             if scanning {
                 GuestScanPanel { endScan() }
@@ -62,24 +97,20 @@ struct StreamView: View {
                         if source == .laptop { Task { await laptop.applyHide(hide.laptopCategories) } }
                     }
                     GuestsRow(canScan: !busy, phoneSource: source == .phone) { beginScan() }
-                    Picker("Output", selection: $direct.mode) {
-                        ForEach(OutputMode.allCases.filter { source == .phone || $0 != .recordOnly }) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(busy)
+                    Divider()
                 }
 
-                let detail = source == .laptop ? laptop.detail : (source == .glasses ? "" : direct.detail)
+                let detail = statusDetail
                 if !detail.isEmpty {
                     Text(detail).font(.footnote).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading).lineLimit(3)
                 }
 
-                startButton
+                streamActions
             }
         }
         .padding(.horizontal).padding(.top, 6).padding(.bottom, 8)
-        .background(Color(red: 0.06, green: 0.07, blue: 0.08).ignoresSafeArea())
+        .background(GlassGuardPalette.background.ignoresSafeArea())
         .onAppear { switchTo(source); runDeveloperTestIfAsked() }
         .onChange(of: source) { _, new in switchTo(new) }
         .sheet(isPresented: $showSettings) { StreamSettingsSheet(source: source) }
@@ -88,7 +119,6 @@ struct StreamView: View {
                 Task { await direct.startRecordOnly(place: place, wearer: wearer, people: people, notes: notes) }
             }
         }
-        .onChange(of: source) { _, new in if new == .laptop && direct.mode == .recordOnly { direct.mode = .live } }
         .onAppear { direct.setHide(hide.hidden) }
         // The new list as it arrives (`guests.guests` itself still holds the old one at this moment).
         .onReceive(guests.$guests) { list in direct.setGuests(list.map { GuestPrint(number: $0.number, prints: $0.prints) }) }
@@ -106,20 +136,43 @@ struct StreamView: View {
 
     private var header: some View {
         HStack {
+            Image("GlassGuardMark")
+                .resizable().scaledToFit()
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
             Text("GlassGuard").font(.title2.bold())
+                .foregroundStyle(GlassGuardPalette.text)
             Spacer()
-            if state == .live && direct.mode == .live {
-                Pill(text: "● LIVE", color: .red)
-            } else if state == .live && direct.mode == .recordOnly {
-                Pill(text: "● REC", color: .red)
-            } else {
-                Pill(text: state == .live ? "Private test" : state.label, color: state.color)
-            }
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape.fill").font(.title3).foregroundStyle(.secondary)
             }
             .accessibilityLabel("Stream settings")
         }
+    }
+
+    private var protectionStatus: some View {
+        let label: String
+        if scanning {
+            label = "Guest scan"
+        } else if source == .phone {
+            if !direct.cameraReady {
+                label = "Camera unavailable"
+            } else if direct.mode == .recordOnly {
+                label = "Original recording"
+            } else if hide.hidden.isDisjoint(with: [.people, .plates, .text]) {
+                label = "Phone filters off"
+            } else {
+                label = "Phone filters selected"
+            }
+        } else if source != .laptop || laptop.server?.reachable != true {
+            label = "Protection unavailable"
+        } else if hide.hidden.isDisjoint(with: [.plates, .text]) {
+            label = "Text and plate filters off"
+        } else {
+            label = "Laptop filters selected"
+        }
+        return Label(label, systemImage: "shield")
+            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
     }
 
     @ViewBuilder private var preview: some View {
@@ -140,7 +193,7 @@ struct StreamView: View {
                 } else if direct.cameraReady {
                     CameraPreview(session: direct.camera.session)
                 } else {
-                    Text("Waiting for camera access…").foregroundStyle(.secondary)
+                    Text(cameraMessage).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 // Flip between back and front camera. Works while streaming.
@@ -182,6 +235,15 @@ struct StreamView: View {
             }
     }
 
+    private var cameraMessage: String {
+        if case let .failed(message) = direct.state { return message }
+        #if targetEnvironment(simulator)
+        return "Use an iPhone or select Laptop webcam to preview video."
+        #else
+        return "Waiting for camera access. If prompted, allow GlassGuard to use the camera."
+        #endif
+    }
+
     private var glassesPreview: some View {
             VStack(spacing: 12) {
                 Image(systemName: "eyeglasses").font(.system(size: 54)).foregroundStyle(.secondary)
@@ -199,7 +261,7 @@ struct StreamView: View {
                     .overlay(alignment: .topTrailing) {
                         if let delay = laptop.previewDelayMs {
                             Pill(text: delay < 0 ? "Laptop camera off" : "Blurred · \(delay) ms behind",
-                                 color: delay < 0 ? .orange : .green).padding(8)
+                                 color: .secondary).padding(8)
                         }
                     }
             } else {
@@ -226,44 +288,60 @@ struct StreamView: View {
 
     // MARK: - Start / stop
 
-    private var startButton: some View {
-        Button {
-            if busy {
+    @ViewBuilder private var streamActions: some View {
+        if busy {
+            Button(direct.mode == .recordOnly ? "Stop recording" : direct.testMode ? "Stop test" : "End stream") {
                 Task { await stopStream() }
-            } else if source == .phone && direct.mode == .recordOnly {
-                askSessionLog = true  // session log first, then record
-            } else if source == .phone && !direct.keySet {
-                showSettings = true   // no key yet: ask for it first
-            } else if direct.mode == .live {
-                confirmLive = true    // going public: confirm first
-            } else {
-                Task { await startStream() }
             }
-        } label: {
-            Text(buttonLabel)
-                .font(.headline)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(busy ? Color.red.opacity(0.85)
-                            : direct.mode == .live ? Color(red: 0.57, green: 0.27, blue: 1.0)
-                            : Color(red: 0.31, green: 0.82, blue: 0.77))
-                .foregroundStyle(busy || direct.mode == .live ? .white : .black)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+            .buttonStyle(.borderedProminent)
+            .tint(GlassGuardPalette.purple)
+        } else if source != .glasses {
+            let modes: [OutputMode] = source == .phone ? [.test, .live, .recordOnly] : [.test, .live]
+            GeometryReader { geometry in
+                let available = max(0, geometry.size.width - 8 * CGFloat(modes.count - 1))
+                let selectedWidth = available * (modes.count == 3 ? 0.42 : 0.60)
+                HStack(spacing: 8) {
+                    ForEach(modes) { mode in
+                        streamOption(mode)
+                            .frame(width: direct.mode == mode ? selectedWidth
+                                   : (available - selectedWidth) / CGFloat(modes.count - 1))
+                    }
+                }
+                .animation(.easeInOut(duration: 0.2), value: direct.mode)
+            }
+            .frame(height: 48)
         }
-        .disabled(source == .glasses)
-        .opacity(source == .glasses ? 0.4 : 1)
     }
 
-    private var buttonLabel: String {
-        if source == .glasses { return "Not available yet" }
-        switch (direct.mode, busy) {
-        case (.live, false): return "Go live on Twitch"
-        case (.live, true): return "End stream"
-        case (.test, false): return "Start private test"
-        case (.test, true): return "Stop test"
-        case (.recordOnly, false): return "Start recording"
-        case (.recordOnly, true): return "Stop recording"
+    private func streamOption(_ mode: OutputMode) -> some View {
+        let selected = direct.mode == mode
+        let title = mode == .live ? "Go live" : mode == .recordOnly
+            ? (selected ? "Start recording" : "Record only") : (selected ? "Start private test" : "Private test")
+        return Button {
+            if !selected {
+                direct.mode = mode
+            } else if mode == .recordOnly {
+                askSessionLog = true
+            } else if source == .phone && !direct.keySet {
+                showSettings = true
+            } else if mode == .test {
+                Task { await startStream() }
+            } else {
+                confirmLive = true
+            }
+        } label: {
+            Text(title)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .foregroundStyle(GlassGuardPalette.text)
+                .background(selected ? GlassGuardPalette.purple : GlassGuardPalette.surface,
+                            in: RoundedRectangle(cornerRadius: 10))
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(selected ? "Continues with this stream mode" : "Selects this stream mode")
     }
 
     private func startStream() async {
@@ -292,7 +370,10 @@ struct StreamView: View {
     private func switchTo(_ source: StreamSource) {
         switch source {
         case .phone: laptop.deactivate(); Task { await direct.attachCamera() }
-        case .laptop: direct.detachCamera(); laptop.activate()
+        case .laptop:
+            if direct.mode == .recordOnly { direct.mode = .live }
+            direct.detachCamera()
+            laptop.activate()
         case .glasses: direct.detachCamera(); laptop.deactivate()
         }
     }

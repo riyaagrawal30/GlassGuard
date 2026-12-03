@@ -104,21 +104,34 @@ struct HideChips: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Hide (tap to turn on or off)").font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 6) {
-                ForEach(HideCategory.allCases) { c in
-                    let on = hide.hidden.contains(c)
-                    Button { hide.toggle(c); onChange() } label: {
-                        Label(c.short, systemImage: on ? c.icon : "eye")
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .foregroundStyle(on ? Color.black : Color.secondary)
-                            .background(Capsule().fill(on ? Color(red: 0.31, green: 0.82, blue: 0.77)
-                                                          : Color.white.opacity(0.08)))
+            HStack {
+                Text("Privacy filters").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(hide.hidden.count) active")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(HideCategory.allCases) { c in
+                        let on = hide.hidden.contains(c)
+                        Button { hide.toggle(c); onChange() } label: {
+                            VStack(spacing: 5) {
+                                Image(systemName: c.icon).font(.subheadline)
+                                Text(c.short).font(.caption.weight(.medium))
+                            }
+                            .frame(width: 94, height: 58)
+                            .foregroundStyle(on ? GlassGuardPalette.protected : Color.secondary)
+                            .background(on ? GlassGuardPalette.protected.opacity(0.12) : GlassGuardPalette.surface,
+                                        in: RoundedRectangle(cornerRadius: 10))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(on ? GlassGuardPalette.protected.opacity(0.33) : Color.clear)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(c.rawValue)
+                        .accessibilityValue(on ? "On" : "Off")
                     }
-                    .accessibilityLabel("\(c.rawValue): \(on ? "hidden" : "shown")")
                 }
             }
         }
@@ -134,34 +147,41 @@ struct GuestsRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(!FaceRecognizer.shared.available ? "Guests: this build has no face model, so every face stays blurred"
-                 : phoneSource ? "Guests (recognized and not blurred)"
-                 : "Guests: recognized on the Phone source only (the laptop blurs every face for now)")
-                .font(.caption).foregroundStyle(.secondary)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    Button(action: onScan) {
-                        VStack(spacing: 4) {
-                            Image(systemName: "faceid").font(.title3)
-                            Text("Scan").font(.caption2.weight(.semibold))
+            Divider()
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Approved guests").font(.subheadline.weight(.semibold))
+                    Text(!FaceRecognizer.shared.available ? "This build has no face model, so every face stays blurred."
+                         : phoneSource ? "Scan guests who consent to appear. Only they stay unblurred."
+                         : "Recognized on the Phone source only. The laptop blurs every face for now.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: onScan) {
+                    Label("Add", systemImage: "faceid")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GlassGuardPalette.text)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(GlassGuardPalette.purple.opacity(0.24),
+                                    in: RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canScan)
+                .opacity(canScan ? 1 : 0.4)
+            }
+
+            if !guests.guests.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(guests.guests) { g in
+                            VStack(spacing: 4) {
+                                Image(uiImage: g.face).resizable().scaledToFill()
+                                    .frame(width: 44, height: 44).clipShape(Circle())
+                                Text("Guest \(g.number)").font(.caption2)
+                            }
+                            .contextMenu { Button("Remove", role: .destructive) { guests.remove(g) } }
                         }
-                        .frame(width: 58, height: 58)
-                        .background(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.3),
-                                                                                    style: StrokeStyle(lineWidth: 1, dash: [4])))
-                    }
-                    .disabled(!canScan)
-                    .opacity(canScan ? 1 : 0.4)
-                    ForEach(guests.guests) { g in
-                        VStack(spacing: 4) {
-                            Image(uiImage: g.face).resizable().scaledToFill()
-                                .frame(width: 44, height: 44).clipShape(Circle())
-                            Text("Guest \(g.number)").font(.caption2)
-                        }
-                        .contextMenu { Button("Remove", role: .destructive) { guests.remove(g) } }
-                    }
-                    if guests.guests.isEmpty {
-                        Text("Scan the face of anyone who agreed to be shown. Everyone else is blurred.")
-                            .font(.caption).foregroundStyle(.secondary).frame(width: 220, alignment: .leading)
                     }
                 }
             }
