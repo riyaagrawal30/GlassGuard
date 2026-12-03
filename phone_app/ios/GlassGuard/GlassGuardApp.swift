@@ -13,6 +13,7 @@ struct GlassGuardApp: App {
     @StateObject private var recordings = RecordingsStore()
     @StateObject private var hide = HideSettings()
     @StateObject private var guests = GuestsStore()   // guest faces: memory only, gone when the app closes
+    @State private var selectedTab: Screen = .stream
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -21,12 +22,29 @@ struct GlassGuardApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                StreamView()
-                    .tabItem { Label("Stream", systemImage: "dot.radiowaves.left.and.right") }
-                RecordingsView()
-                    .tabItem { Label("Recordings", systemImage: "film.stack") }
+            VStack(spacing: 0) {
+                TabView(selection: $selectedTab) {
+                    StreamView()
+                        .toolbar(.hidden, for: .tabBar)
+                        .tag(Screen.stream)
+                    RecordingsView()
+                        .toolbar(.hidden, for: .tabBar)
+                        .tag(Screen.recordings)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .layoutPriority(-1)
+
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack(spacing: 0) {
+                        tabButton(.stream, title: "Stream", icon: "dot.radiowaves.left.and.right")
+                        tabButton(.recordings, title: "Recordings", icon: "film.stack")
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
+            .background(GlassGuardPalette.background.ignoresSafeArea())
+            .tint(GlassGuardPalette.purple)
             .environmentObject(direct)
             .environmentObject(laptop)
             .environmentObject(recordings)
@@ -41,5 +59,26 @@ struct GlassGuardApp: App {
                 // A laptop stream keeps going on the laptop; the phone is only the remote control.
             }
         }
+    }
+
+    private enum Screen: Hashable {
+        case stream, recordings
+    }
+
+    private func tabButton(_ screen: Screen, title: String, icon: String) -> some View {
+        let selected = selectedTab == screen
+        return Button {
+            selectedTab = screen
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: icon).font(.headline)
+                Text(title).font(.caption2)
+            }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
+            .foregroundStyle(selected ? GlassGuardPalette.purple : Color.secondary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

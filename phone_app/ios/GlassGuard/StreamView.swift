@@ -15,6 +15,14 @@
 
 import SwiftUI
 
+enum GlassGuardPalette {
+    static let background = Color(red: 16/255, green: 17/255, blue: 22/255)
+    static let surface = Color(red: 32/255, green: 33/255, blue: 41/255)
+    static let purple = Color(red: 124/255, green: 58/255, blue: 237/255)
+    static let protected = Color(red: 74/255, green: 222/255, blue: 128/255)
+    static let text = Color(red: 244/255, green: 244/255, blue: 245/255)
+}
+
 enum StreamSource: String, CaseIterable, Identifiable {
     case phone = "Phone"
     case glasses = "Meta glasses"
@@ -37,19 +45,46 @@ struct StreamView: View {
     private var busy: Bool { direct.state.isBusy || laptop.state.isBusy }
     private var state: DirectState { source == .laptop ? laptop.state : (source == .glasses ? .idle : direct.state) }
 
-    var body: some View {
-        VStack(spacing: 10) {
-            header
-            Picker("Stream from", selection: $source) {
-                ForEach(StreamSource.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .disabled(busy || scanning)   // stop the stream before switching source
+    private var statusDetail: String {
+        if case let .failed(message) = state { return message }
+        return source == .laptop ? laptop.detail : (source == .glasses ? "" : direct.detail)
+    }
 
-            preview
+    var body: some View {
+        VStack(spacing: 8) {
+            header
+            HStack {
+                protectionStatus
+                Spacer()
+                Text(busy ? (direct.testMode ? "Private test" : state.label) : "Preview mode")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Menu {
+                Picker("Camera source", selection: $source) {
+                    ForEach(StreamSource.allCases) { option in
+                        Text(option == .phone ? "iPhone camera" : option.rawValue).tag(option)
+                    }
+                }
+            } label: {
+                HStack {
+                    Label(source == .phone ? "iPhone camera" : source.rawValue,
+                          systemImage: source == .phone ? "iphone" : source == .glasses ? "eyeglasses" : "laptopcomputer")
+                    Spacer()
+                    Image(systemName: "chevron.down").font(.caption)
+                }
+                .font(.subheadline)
+                .foregroundStyle(GlassGuardPalette.text)
+                .padding(12)
+                .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 9))
+            }
+            .accessibilityLabel("Camera source: " + (source == .phone ? "iPhone camera" : source.rawValue))
+            .disabled(busy || scanning)
+
+            Color.black
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black)
+                .overlay { preview }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
+                .layoutPriority(-1)
 
             if scanning {
                 GuestScanPanel { endScan() }
@@ -57,25 +92,20 @@ struct StreamView: View {
                 if source != .glasses {
                     HideChips { if source == .laptop { Task { await laptop.applyHide(hide.laptopCategories) } } }
                     GuestsRow(canScan: !busy) { beginScan() }
-                    Picker("Twitch", selection: $direct.testMode) {
-                        Text("Live on Twitch").tag(false)
-                        Text("Private test").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(busy)
+                    Divider()
                 }
 
-                let detail = source == .laptop ? laptop.detail : (source == .glasses ? "" : direct.detail)
+                let detail = statusDetail
                 if !detail.isEmpty {
                     Text(detail).font(.footnote).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading).lineLimit(3)
                 }
 
-                startButton
+                streamActions
             }
         }
         .padding(.horizontal).padding(.top, 6).padding(.bottom, 8)
-        .background(Color(red: 0.06, green: 0.07, blue: 0.08).ignoresSafeArea())
+        .background(GlassGuardPalette.background.ignoresSafeArea())
         .onAppear { switchTo(source); runDeveloperTestIfAsked() }
         .onChange(of: source) { _, new in switchTo(new) }
         .sheet(isPresented: $showSettings) { StreamSettingsSheet(source: source) }
@@ -93,18 +123,33 @@ struct StreamView: View {
 
     private var header: some View {
         HStack {
+            Image("GlassGuardMark")
+                .resizable().scaledToFit()
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
             Text("GlassGuard").font(.title2.bold())
+                .foregroundStyle(GlassGuardPalette.text)
             Spacer()
-            if state == .live && !direct.testMode {
-                Pill(text: "● LIVE", color: .red)
-            } else {
-                Pill(text: state == .live ? "Private test" : state.label, color: state.color)
-            }
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape.fill").font(.title3).foregroundStyle(.secondary)
             }
             .accessibilityLabel("Stream settings")
         }
+    }
+
+    private var protectionStatus: some View {
+        let label: String
+        if scanning {
+            label = "Guest scan"
+        } else if source != .laptop || laptop.server?.reachable != true {
+            label = "Protection unavailable"
+        } else if hide.hidden.isDisjoint(with: [.plates, .text]) {
+            label = "Text and plate filters off"
+        } else {
+            label = "Laptop filters selected"
+        }
+        return Label(label, systemImage: "shield")
+            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
     }
 
     @ViewBuilder private var preview: some View {
@@ -122,7 +167,7 @@ struct StreamView: View {
                 if direct.cameraReady {
                     CameraPreview(session: direct.camera.session)
                 } else {
-                    Text("Waiting for camera access…").foregroundStyle(.secondary)
+                    Text(cameraMessage).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 // Flip between back and front camera. Works while streaming.
@@ -150,6 +195,15 @@ struct StreamView: View {
             }
     }
 
+    private var cameraMessage: String {
+        if case let .failed(message) = direct.state { return message }
+        #if targetEnvironment(simulator)
+        return "Use an iPhone or select Laptop webcam to preview video."
+        #else
+        return "Waiting for camera access. If prompted, allow GlassGuard to use the camera."
+        #endif
+    }
+
     private var glassesPreview: some View {
             VStack(spacing: 12) {
                 Image(systemName: "eyeglasses").font(.system(size: 54)).foregroundStyle(.secondary)
@@ -167,7 +221,7 @@ struct StreamView: View {
                     .overlay(alignment: .topTrailing) {
                         if let delay = laptop.previewDelayMs {
                             Pill(text: delay < 0 ? "Laptop camera off" : "Blurred · \(delay) ms behind",
-                                 color: delay < 0 ? .orange : .green).padding(8)
+                                 color: .secondary).padding(8)
                         }
                     }
             } else {
@@ -194,31 +248,54 @@ struct StreamView: View {
 
     // MARK: - Start / stop
 
-    private var startButton: some View {
-        Button {
-            if busy {
+    @ViewBuilder private var streamActions: some View {
+        if busy {
+            Button(direct.testMode ? "Stop test" : "End stream") {
                 Task { await stopStream() }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(GlassGuardPalette.purple)
+        } else if source != .glasses {
+            GeometryReader { geometry in
+                let available = max(0, geometry.size.width - 8)
+                let selectedWidth = available * 0.60
+                HStack(spacing: 8) {
+                    streamOption(testMode: true)
+                        .frame(width: direct.testMode ? selectedWidth : available - selectedWidth)
+                    streamOption(testMode: false)
+                        .frame(width: direct.testMode ? available - selectedWidth : selectedWidth)
+                }
+                .animation(.easeInOut(duration: 0.2), value: direct.testMode)
+            }
+            .frame(height: 48)
+        }
+    }
+
+    private func streamOption(testMode: Bool) -> some View {
+        let selected = direct.testMode == testMode
+        return Button {
+            if !selected {
+                direct.testMode = testMode
             } else if source == .phone && !direct.keySet {
-                showSettings = true   // no key yet: ask for it first
-            } else if !direct.testMode {
-                confirmLive = true    // going public: confirm first
-            } else {
+                showSettings = true
+            } else if testMode {
                 Task { await startStream() }
+            } else {
+                confirmLive = true
             }
         } label: {
-            Text(source == .glasses ? "Not available yet"
-                 : busy ? (direct.testMode ? "Stop test" : "End stream")
-                 : (direct.testMode ? "Start private test" : "Go live on Twitch"))
-                .font(.headline)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(busy ? Color.red.opacity(0.85)
-                            : direct.testMode ? Color(red: 0.31, green: 0.82, blue: 0.77) : Color(red: 0.57, green: 0.27, blue: 1.0))
-                .foregroundStyle(busy || !direct.testMode ? .white : .black)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+            Text(testMode ? (selected ? "Start private test" : "Private test") : "Go live")
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .foregroundStyle(GlassGuardPalette.text)
+                .background(selected ? GlassGuardPalette.purple : GlassGuardPalette.surface,
+                            in: RoundedRectangle(cornerRadius: 10))
         }
-        .disabled(source == .glasses)
-        .opacity(source == .glasses ? 0.4 : 1)
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(selected ? "Continues with this stream mode" : "Selects this stream mode")
     }
 
     private func startStream() async {
