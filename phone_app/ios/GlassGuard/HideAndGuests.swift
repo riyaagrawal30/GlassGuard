@@ -11,6 +11,9 @@
 //   - guests are numbered ("Guest 1"), never linked to a name,
 //   - the face picture and its faceprints are kept IN MEMORY ONLY (never saved to disk), and
 //   - all guest faces are deleted when a live stream ends (or the app closes).
+//   Guests can be added before going live or mid-stream (Phone source): the stream keeps going
+//   during the scan and the new guest stays blurred until they're added. Removing a guest
+//   (long-press) blurs them again from the next frame.
 //   The scan takes three pictures a moment apart. Each must show exactly one face, which is
 //   turned into a faceprint (GuestRecognition.swift). While streaming from the Phone, a face that matches
 //   a guest's faceprints is left clear; every other face is blurred.
@@ -198,6 +201,8 @@ struct GuestsRow: View {
 struct GuestScanPanel: View {
     @EnvironmentObject var direct: DirectStreamer
     @EnvironmentObject var guests: GuestsStore
+    /// Scanning mid-stream: the stream keeps going, with this guest blurred until they're added.
+    var live = false
     var onClose: () -> Void
     @State private var found: UIImage?
     @State private var prints: [[Float]] = []
@@ -239,7 +244,8 @@ struct GuestScanPanel: View {
                 }
                 .buttonStyle(.borderedProminent).disabled(scanning || !direct.cameraReady)
             }
-            Text("The face and its faceprint are kept in memory only, never saved, and deleted when the live stream ends.")
+            Text((live ? "Once added, they're unblurred within a moment. " : "")
+                 + "The face and its faceprint are kept in memory only, never saved, and deleted when the live stream ends.")
                 .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
     }
