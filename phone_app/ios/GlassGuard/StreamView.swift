@@ -41,6 +41,7 @@ struct StreamView: View {
     /// controls replace the usual ones. (One camera view only: see GuestScanPanel.)
     @State private var scanning = false
     @State private var confirmLive = false
+    @State private var askSessionLog = false   // Record only: session log before recording
 
     private var busy: Bool { direct.state.isBusy || laptop.state.isBusy }
     private var state: DirectState { source == .laptop ? laptop.state : (source == .glasses ? .idle : direct.state) }
@@ -90,7 +91,10 @@ struct StreamView: View {
                 GuestScanPanel { endScan() }
             } else {
                 if source != .glasses {
-                    HideChips { if source == .laptop { Task { await laptop.applyHide(hide.laptopCategories) } } }
+                    HideChips {
+                        direct.setHide(hide.hidden)
+                        if source == .laptop { Task { await laptop.applyHide(hide.laptopCategories) } }
+                    }
                     GuestsRow(canScan: !busy) { beginScan() }
                     Divider()
                 }
@@ -109,12 +113,18 @@ struct StreamView: View {
         .onAppear { switchTo(source); runDeveloperTestIfAsked() }
         .onChange(of: source) { _, new in switchTo(new) }
         .sheet(isPresented: $showSettings) { StreamSettingsSheet(source: source) }
+        .sheet(isPresented: $askSessionLog) {
+            SessionLogSheet { place, wearer, people, notes in
+                Task { await direct.startRecordOnly(place: place, wearer: wearer, people: people, notes: notes) }
+            }
+        }
+        .onAppear { direct.setHide(hide.hidden) }
         .alert("Go live on Twitch?", isPresented: $confirmLive) {
             Button("Go live") { Task { await startStream() } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(source == .phone
-                 ? "Anyone can watch your channel. Nothing is blurred when streaming from the phone yet."
+                 ? "Anyone can watch your channel. The phone blurs faces and text (screens and location aren't covered on the phone yet)."
                  : "Anyone can watch your channel. The laptop blurs what you chose to hide.")
         }
     }
@@ -141,6 +151,16 @@ struct StreamView: View {
         let label: String
         if scanning {
             label = "Guest scan"
+        } else if source == .phone {
+            if !direct.cameraReady {
+                label = "Camera unavailable"
+            } else if direct.mode == .recordOnly {
+                label = "Original recording"
+            } else if hide.hidden.isDisjoint(with: [.people, .plates, .text]) {
+                label = "Phone filters off"
+            } else {
+                label = "Phone filters selected"
+            }
         } else if source != .laptop || laptop.server?.reachable != true {
             label = "Protection unavailable"
         } else if hide.hidden.isDisjoint(with: [.plates, .text]) {
@@ -164,7 +184,10 @@ struct StreamView: View {
 
     private var phonePreview: some View {
             ZStack(alignment: .topTrailing) {
-                if direct.cameraReady {
+                if direct.cameraReady && direct.showViewers && !scanning, let blurred = direct.viewerImage {
+                    Image(uiImage: blurred).resizable().scaledToFit()   // exactly what viewers get
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if direct.cameraReady {
                     CameraPreview(session: direct.camera.session)
                 } else {
                     Text(cameraMessage).foregroundStyle(.secondary)
@@ -181,6 +204,17 @@ struct StreamView: View {
                 .padding(10)
                 .accessibilityLabel(direct.usingFrontCamera ? "Switch to back camera" : "Switch to front camera")
             }
+            .overlay(alignment: .topLeading) {
+                if !scanning {   // switch the preview between "what viewers see" (blurred) and the plain camera
+                    Button { direct.showViewers.toggle() } label: {
+                        Label(direct.showViewers ? "Viewers see" : "Camera", systemImage: direct.showViewers ? "eye.fill" : "camera.fill")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(Capsule().fill(Color.black.opacity(0.55)))
+                    }
+                    .padding(10)
+                }
+            }
             .overlay {
                 if scanning {   // face guide
                     Circle().strokeBorder(Color.white.opacity(0.75), style: StrokeStyle(lineWidth: 3, dash: [10]))
@@ -188,8 +222,11 @@ struct StreamView: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                Text(scanning ? "Scanning a guest" : "Not blurred in Phone mode yet").font(.caption2.weight(.semibold))
-                    .foregroundStyle(scanning ? .white : .orange)
+                Text(scanning ? "Scanning a guest"
+                     : direct.mode == .recordOnly ? "Record only saves the ORIGINAL (training data)"
+                     : direct.blurInfo.isEmpty ? "Starting…" : direct.blurInfo)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(scanning ? .white : direct.mode == .recordOnly ? .orange : .green)
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Capsule().fill(Color.black.opacity(0.6))).padding(8)
             }
@@ -250,44 +287,50 @@ struct StreamView: View {
 
     @ViewBuilder private var streamActions: some View {
         if busy {
-            Button(direct.testMode ? "Stop test" : "End stream") {
+            Button(direct.mode == .recordOnly ? "Stop recording" : direct.testMode ? "Stop test" : "End stream") {
                 Task { await stopStream() }
             }
             .buttonStyle(.borderedProminent)
             .tint(GlassGuardPalette.purple)
         } else if source != .glasses {
+            let modes: [OutputMode] = source == .phone ? [.test, .live, .recordOnly] : [.test, .live]
             GeometryReader { geometry in
-                let available = max(0, geometry.size.width - 8)
-                let selectedWidth = available * 0.60
+                let available = max(0, geometry.size.width - 8 * CGFloat(modes.count - 1))
+                let selectedWidth = available * (modes.count == 3 ? 0.42 : 0.60)
                 HStack(spacing: 8) {
-                    streamOption(testMode: true)
-                        .frame(width: direct.testMode ? selectedWidth : available - selectedWidth)
-                    streamOption(testMode: false)
-                        .frame(width: direct.testMode ? available - selectedWidth : selectedWidth)
+                    ForEach(modes) { mode in
+                        streamOption(mode)
+                            .frame(width: direct.mode == mode ? selectedWidth
+                                   : (available - selectedWidth) / CGFloat(modes.count - 1))
+                    }
                 }
-                .animation(.easeInOut(duration: 0.2), value: direct.testMode)
+                .animation(.easeInOut(duration: 0.2), value: direct.mode)
             }
             .frame(height: 48)
         }
     }
 
-    private func streamOption(testMode: Bool) -> some View {
-        let selected = direct.testMode == testMode
+    private func streamOption(_ mode: OutputMode) -> some View {
+        let selected = direct.mode == mode
+        let title = mode == .live ? "Go live" : mode == .recordOnly
+            ? (selected ? "Start recording" : "Record only") : (selected ? "Start private test" : "Private test")
         return Button {
             if !selected {
-                direct.testMode = testMode
+                direct.mode = mode
+            } else if mode == .recordOnly {
+                askSessionLog = true
             } else if source == .phone && !direct.keySet {
                 showSettings = true
-            } else if testMode {
+            } else if mode == .test {
                 Task { await startStream() }
             } else {
                 confirmLive = true
             }
         } label: {
-            Text(testMode ? (selected ? "Start private test" : "Private test") : "Go live")
+            Text(title)
                 .font(.subheadline.weight(selected ? .semibold : .regular))
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.75)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .foregroundStyle(GlassGuardPalette.text)
                 .background(selected ? GlassGuardPalette.purple : GlassGuardPalette.surface,
@@ -299,7 +342,7 @@ struct StreamView: View {
     }
 
     private func startStream() async {
-        print("[GlassGuard] stream: starting \(direct.testMode ? "PRIVATE TEST" : "LIVE") from \(source.rawValue), "
+        print("[GlassGuard] stream: starting \(direct.mode.label) from \(source.rawValue), "
               + "hide \(hide.hidden.map(\.rawValue).sorted()), \(guests.guests.count) guest(s)")
         switch source {
         case .phone: await direct.start()
@@ -309,7 +352,7 @@ struct StreamView: View {
     }
 
     private func stopStream() async {
-        let wasLive = !direct.testMode
+        let wasLive = direct.mode == .live
         switch source {
         case .phone: await direct.stop()
         case .laptop: await laptop.stop()
@@ -324,7 +367,10 @@ struct StreamView: View {
     private func switchTo(_ source: StreamSource) {
         switch source {
         case .phone: laptop.deactivate(); Task { await direct.attachCamera() }
-        case .laptop: direct.detachCamera(); laptop.activate()
+        case .laptop:
+            if direct.mode == .recordOnly { direct.mode = .live }
+            direct.detachCamera()
+            laptop.activate()
         case .glasses: direct.detachCamera(); laptop.deactivate()
         }
     }
@@ -366,11 +412,20 @@ struct StreamView: View {
             source = .phone
             let url = value("-glassguard-twitch-test").flatMap { $0.hasPrefix("rtmp") ? $0 : nil } ?? twitchIngestURL
             run = { await direct.attachCamera(); await direct.runTwitchTest(url: url) }
+        } else if args.contains("-glassguard-record-only") {
+            source = .phone
+            run = { await direct.attachCamera(); await direct.runRecordOnlyTest() }
+        } else if args.contains("-glassguard-front-check") {
+            source = .phone
+            run = { await direct.attachCamera(); direct.camera.runFrontCameraCheck() }
+        } else if args.contains("-glassguard-blur-selftest") {
+            source = .phone
+            run = { direct.runBlurSelfTest() }
         } else if args.contains("-glassguard-laptop-test") {
             source = .laptop
             laptop.useTestCamera = true
             run = {
-                direct.testMode = true   // developer tests never go public
+                direct.mode = .test   // developer tests never go public
                 for _ in 0..<40 where laptop.server?.reachable != true { try? await Task.sleep(nanoseconds: 500_000_000) }
                 print("[GlassGuard] laptop test: laptop \(laptop.server?.name ?? "NOT FOUND"), reachable \(laptop.server?.reachable ?? false)")
                 await laptop.start(testMode: true, saveCopy: record, hide: hide.laptopCategories)

@@ -51,6 +51,8 @@ I also found the browser was showing old copies of the dashboard files after upd
   - **Hide** buttons (People, Plates, Text, Location). In Laptop webcam mode they switch the laptop pipeline's categories.
   - **Guest face scan**: Apple's face finder checks there's one face. The guest must agree. Faces are numbered, never named, kept in memory only, and deleted when the live stream ends. Not used for blurring until the faces model is in.
   - **Live on Twitch** (the default, with a confirmation) or **Private test**.
+- **Blurring on the phone:** Phone mode now blurs faces and text with Apple's built-in detectors (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. On my iPhone it took 7–11 ms per frame at 30 fps. It's a stand-in until our own models are converted to Core ML. Screens and location are laptop only.
+- **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - I first tried a streaming library (HaishinKit), but it pulled in about 400 MB of packages, so I wrote only the part we need.
 
 **How I tested it.** `python -m pipeline.test_pipeline` runs 10 tests. They check the gate with a crashing detector, garbage boxes, a slow detector, broken and missing frames, and a detector that tries to change the frame. They also check that the key never shows up. I also ran the server with the fake phone: about 15 fps, around 5 ms per frame, no fail-closed frames while sending, and a hold frame once it stopped.
@@ -72,4 +74,51 @@ _Not written yet._
 
 ## Data and evaluation lead (Louie)
 
-_Not written yet._
+My part answers one question: **when the streamer is talking to someone, which faces should stay clear?** Every face gets blurred by default. The participant classifier picks out the people who are actually part of the conversation (guests) from the ones who just happen to walk past (bystanders). My code is in `eval/`, `training/participants/` and `detectors/participants.py`.
+
+**Where the data came from.** Filming and hand-labeling enough of our own footage before the deadline wasn't realistic, so I used a public dataset: AVA-ActiveSpeaker (Google, CC BY 4.0). I only downloaded the annotation files, no video. They already have every face box, a track ID that follows each person across frames, and whether that person is speaking. That's about 38,000 face tracks from 153 movie clips. AVA has no idea what a "guest" is, so I used the closest thing it has: **a track that speaks at least once counts as a guest.** It's a stand-in, and these are movie scenes, not IRL streams. I'd rather say that up front than have a judge find it.
+
+To see whether it holds up on real street footage, I also collected 4 short Pexels clips: a couple in a market, a man talking to the camera on a busy street, four friends outside a museum, and two people talking on a street. I found the faces offline with OpenCV's YuNet detector and a simple tracker, then labeled every track by hand. Faces printed on billboards got their own `not_person` label and don't count. All data lives in `data/`, outside git; the description of PR #10 has the download commands.
+
+**Splitting (`eval/make_splits.py`).** AVA has about 25 rows per second for every face, and frame 100 looks almost exactly like frame 101. If you split by frame, the model has basically seen the test during training: great scores that mean nothing. So I split by **whole video**:
+- 100 videos to train on;
+- 20 for validation, picked with a fixed seed so everyone gets the same split;
+- 33 as the test set;
+- the Pexels clips as a separate real-world test.
+
+The script refuses to finish if a video ever lands in two splits.
+
+**The baseline.** "The biggest face in the frame is the guest." On validation it gets F1 0.653, which sounds fine until you look at the leak rate: **59% of bystanders stay unblurred.** A lot of faces are alone in the frame, especially in close-ups, and the baseline calls every one of them a guest.
+
+**The model.** For each track I turn the boxes into 16 numbers:
+- how big the face is;
+- where it sits in the frame;
+- how much it moves;
+- how long it lasts;
+- how it compares with the other faces in the same frame, like its size rank and its size next to the biggest face.
+
+Nothing about speaking, identity or pixels. The live pipeline will only have boxes and track IDs, so training can't lean on anything else. Then XGBoost: I tried a few settings and kept the best one on validation (AUC 0.785).
+
+**Picking the threshold.** The model gives each track a probability of being a guest, and where you draw the line is really a product call. A guest who gets blurred is annoying. A stranger who doesn't get blurred is the exact thing this app exists to prevent. So my rule was: take the lowest leak rate whose F1 is still at least the baseline's. That came out at **0.55**.
+
+| Validation (5,221 tracks) | F1 | Leak rate (bystander unblurred) | Over-blur rate (guest blurred) |
+|---|---|---|---|
+| Baseline: biggest face | 0.653 | 59.0% | 19.9% |
+| XGBoost at 0.55 | 0.665 | 20.2% | 39.1% |
+| XGBoost at 0.35 | 0.719 | 48.9% | 13.6% |
+
+At 0.55 we leak about a third as many bystanders as the baseline, and we pay for it by blurring more guests. At 0.35 the model beats the baseline on all three numbers. The features it leaned on most were the size rank, how long the track lasts, and the size compared with the biggest face. The duration one makes me a bit suspicious, because AVA cuts its tracks at about 10 seconds. Checking things like that is exactly what the real-world test is for.
+
+**Running it.**
+```bash
+python -m eval.make_splits
+python -m training.participants.train
+python -m eval.run_eval --split val
+python -m eval.charts --split val   # figures go to eval/figures/
+```
+
+**Not done yet.**
+- Final scores on test and real_test. I'm keeping them untouched on purpose and will score them once, after the model is frozen.
+- Plugging it into the live pipeline. It needs track IDs from `faces.detect`; then `participants` hands back the guest track IDs, and the pipeline skips blurring those. `detect()` stays a placeholder until we agree on that.
+- Live, the features would come from a track's history so far, not the whole track.
+- Some consented test clips of our own, using Aryan's Record only mode.

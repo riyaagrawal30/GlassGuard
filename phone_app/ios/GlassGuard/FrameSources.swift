@@ -4,6 +4,15 @@
 // - PhoneCameraSource: the iPhone's camera, back or front (flip() switches, even mid-stream).
 // The Ray-Ban Meta glasses will be another FrameSource (Meta Wearables Device Access
 // Toolkit); the encoder, sender and recorder won't need to change when it arrives.
+//
+// Every frame leaves here as LANDSCAPE 1280 x 720 (16:9, the usual shape for Twitch), upright
+// and level with the horizon, for both cameras:
+// - Each camera follows how the phone is held, using Apple's RotationCoordinator, which gives
+//   each camera its OWN correct angle. (The front camera needs a different angle from the back
+//   one; forcing it to the back camera's 90 degrees left the picture sideways.)
+// - Both capture in 4:3 (1920 x 1440), the camera's full picture. Held upright, the picture is
+//   1440 wide and the middle 16:9 strip is used (1440 x 810, a third wider than a 16:9 mode
+//   gives); held sideways, the full 1920 width is used.
 
 import AVFoundation
 import CoreImage
@@ -20,15 +29,21 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     let session = AVCaptureSession()
     var onFrame: ((CIImage) -> Void)?
 
+    static let outputWidth = 1280, outputHeight = 720
+
     private let queue = DispatchQueue(label: "glassguard.camera")
     private let output = AVCaptureVideoDataOutput()
     private var input: AVCaptureDeviceInput?
-    private(set) var position: AVCaptureDevice.Position = .back
+    private(set) var position: AVCaptureDevice.Position =
+        ProcessInfo.processInfo.arguments.contains("-glassguard-start-front") ? .front : .back   // developer check
     private var configured = false
     private var sending = false
     private var paused = false
     private var minInterval: CFTimeInterval = 1.0 / 15
     private var lastFrame: CFTimeInterval = 0
+    private var lastSize = CGSize.zero
+    private var rotation: AVCaptureDevice.RotationCoordinator?   // keeps the picture level as the phone turns
+    private var rotationWatch: NSKeyValueObservation?
 
     /// Ask for camera permission and turn the camera on (for the on-screen preview).
     func prepare(completion: @escaping (Bool) -> Void) {
@@ -66,44 +81,117 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
                 self.session.addInput(newInput)
                 self.input = newInput
                 self.position = target
+                self.useFullPicture(device)
             } else if let old = self.input {
                 self.session.addInput(old)   // couldn't switch: keep the old camera
             }
-            self.setPortrait()
             self.session.commitConfiguration()
+            self.followRotation(of: self.input?.device ?? device)
             print("[GlassGuard] camera: now using the \(self.position == .front ? "front" : "back") camera")
             let now = self.position
             DispatchQueue.main.async { completion?(now) }
         }
     }
 
+
     private func configure() -> Bool {
         if configured { return true }
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
               let input = try? AVCaptureDeviceInput(device: device) else { return false }
         session.beginConfiguration()
-        session.sessionPreset = .hd1280x720
+        session.sessionPreset = .high   // replaced by the 4:3 mode in useFullPicture(_:)
         if session.canAddInput(input) { session.addInput(input); self.input = input }
+        useFullPicture(device)
         output.alwaysDiscardsLateVideoFrames = true   // never queue old frames
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.setSampleBufferDelegate(self, queue: queue)
         if session.canAddOutput(output) { session.addOutput(output) }
-        setPortrait()
+        if let connection = output.connection(with: .video), connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false   // not mirrored: text reads correctly for viewers
+        }
         session.commitConfiguration()
         configured = true
+        followRotation(of: device)
         return true
     }
 
-    /// Portrait 720 x 1280 frames, upright for viewers (not mirrored, so text reads correctly),
-    /// for both cameras. A new camera gets a new connection, so this runs after every flip.
-    private func setPortrait() {
-        guard let connection = output.connection(with: .video) else { return }
-        if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
-        if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = false
+    /// The camera's full 4:3 picture (1920 x 1440) at 30 fps, for the widest view once it's turned
+    /// upright and cut to 16:9. Falls back to whatever mode the camera has if it lacks one.
+    private func useFullPicture(_ device: AVCaptureDevice) {
+        let candidates = device.formats.filter { f in
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return d.width == 1920 && d.height == 1440 && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 30 }
+        }
+        let fullRange = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        guard let format = candidates.first(where: { CMFormatDescriptionGetMediaSubType($0.formatDescription) == fullRange })
+                ?? candidates.first,
+              (try? device.lockForConfiguration()) != nil else { return }
+        device.activeFormat = format
+        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+        device.unlockForConfiguration()
+    }
+
+    /// Keep the camera's picture level with the horizon as the phone turns (upright or sideways).
+    /// A new camera gets a new connection, so this runs after every flip.
+    private func followRotation(of device: AVCaptureDevice) {
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        rotation = coordinator
+        let apply = { [weak self] (angle: CGFloat) in
+            self?.queue.async {
+                guard let self, let connection = self.output.connection(with: .video) else { return }
+                if connection.isVideoMirroringSupported {
+                    connection.automaticallyAdjustsVideoMirroring = false
+                    connection.isVideoMirrored = false
+                }
+                if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+            }
+        }
+        apply(coordinator.videoRotationAngleForHorizonLevelCapture)
+        print("[GlassGuard] camera: \(device.position == .front ? "front" : "back") camera follows the phone, "
+              + "now \(Int(coordinator.videoRotationAngleForHorizonLevelCapture)) degrees")
+        rotationWatch = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { c, _ in
+            apply(c.videoRotationAngleForHorizonLevelCapture)
         }
     }
+
+    // MARK: - Making every frame landscape 1280 x 720
+
+    private let cropContext = CIContext(options: [.cacheIntermediates: false])
+    private var cropPool: CVPixelBufferPool?
+
+    /// Any camera frame -> a landscape 1280 x 720 frame. A wide picture is scaled (trimmed to
+    /// exactly 16:9 if needed); an upright (tall) picture gives its middle 16:9 strip.
+    /// Not private: the blur self-test pushes known pictures through it.
+    func landscapeFrame(_ pixels: CVPixelBuffer) -> CVPixelBuffer? {
+        let w = CGFloat(CVPixelBufferGetWidth(pixels)), h = CGFloat(CVPixelBufferGetHeight(pixels))
+        if Int(w) == Self.outputWidth && Int(h) == Self.outputHeight { return pixels }
+        // The largest 16:9 area in the middle of the picture.
+        let cropW = min(w, h * 16 / 9), cropH = cropW * 9 / 16
+        let crop = CGRect(x: ((w - cropW) / 2).rounded(), y: ((h - cropH) / 2).rounded(),
+                          width: cropW.rounded(), height: cropH.rounded())
+        let scale = CGFloat(Self.outputWidth) / crop.width
+        let image = CIImage(cvPixelBuffer: pixels)
+            .cropped(to: crop)
+            .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        if cropPool == nil {
+            let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                        kCVPixelBufferWidthKey as String: Self.outputWidth,
+                                        kCVPixelBufferHeightKey as String: Self.outputHeight,
+                                        kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+            CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &cropPool)
+        }
+        guard let cropPool else { return nil }
+        var out: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, cropPool, &out)
+        guard let out else { return nil }
+        cropContext.render(image, to: out, bounds: CGRect(x: 0, y: 0, width: Self.outputWidth, height: Self.outputHeight),
+                           colorSpace: CGColorSpaceCreateDeviceRGB())
+        return out
+    }
+
+    // MARK: - Still pictures (guest scan)
 
     /// One still picture from the camera (for the guest face scan). Kept in memory only.
     func snapshot(completion: @escaping (CGImage?) -> Void) {
@@ -111,17 +199,46 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     }
     private var snapshotHandler: ((CGImage?) -> Void)?
     private let snapshotContext = CIContext()
+    private var rawSnapshotHandler: ((CGImage?) -> Void)?
+
+    /// The camera's next frame exactly as it arrives (no rotation or cropping), for the front
+    /// camera check. Blocks the caller (not the camera) for at most 2 s.
+    func rawSnapshotSync() -> CGImage? {
+        let done = DispatchSemaphore(value: 0)
+        var image: CGImage?
+        queue.async { self.rawSnapshotHandler = { image = $0; done.signal() } }
+        _ = done.wait(timeout: .now() + 2)
+        return image
+    }
+
+    // MARK: - Frames from the camera
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if let handler = snapshotHandler, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) {
+        guard let raw = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if let handler = rawSnapshotHandler {
+            rawSnapshotHandler = nil
+            let image = CIImage(cvPixelBuffer: raw)
+            handler(snapshotContext.createCGImage(image, from: image.extent))
+        }
+        let size = CGSize(width: CVPixelBufferGetWidth(raw), height: CVPixelBufferGetHeight(raw))
+        if size != lastSize {   // log when the camera's picture size changes (e.g. after a flip)
+            lastSize = size
+            print("[GlassGuard] camera: camera gives \(Int(size.width))x\(Int(size.height))"
+                  + (size.width > size.height ? " (wide), scaled to 1280x720" : " (upright), middle strip cut to 1280x720"))
+        }
+        let wantsSnapshot = snapshotHandler != nil
+        guard sending || wantsSnapshot else { return }
+        let now = CACurrentMediaTime()
+        if !wantsSnapshot && now - lastFrame < minInterval * 0.9 { return }   // keep to the chosen frame rate
+        guard let pixels = landscapeFrame(raw) else { return }
+
+        if let handler = snapshotHandler {
             snapshotHandler = nil
             let image = CIImage(cvPixelBuffer: pixels)
-            let still = snapshotContext.createCGImage(image, from: image.extent)   // copy: the camera reuses its buffers
+            let still = snapshotContext.createCGImage(image, from: image.extent)   // copy: buffers get reused
             DispatchQueue.main.async { handler(still) }
         }
-        guard sending, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let now = CACurrentMediaTime()
-        guard now - lastFrame >= minInterval * 0.9 else { return }   // keep to the chosen frame rate
+        guard sending, now - lastFrame >= minInterval * 0.9 else { return }
         lastFrame = now
         onFrame?(CIImage(cvPixelBuffer: pixels))
     }

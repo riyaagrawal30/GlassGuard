@@ -27,10 +27,11 @@ enum RecordingFiles {
         return url
     }
 
-    static func newFile(kind: String = "original") -> URL {
+    /// e.g. "GlassGuard 2026-12-03 14.02.10 blurred.mp4" (a pair shares the same date).
+    static func newFile(kind: String = "original", date: Date = Date()) -> URL {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return folder.appendingPathComponent("GlassGuard \(f.string(from: Date())) \(kind).mp4")
+        return folder.appendingPathComponent("GlassGuard \(f.string(from: date)) \(kind).mp4")
     }
 
     /// Delete recordings older than 14 days. Returns how many were deleted.
@@ -133,9 +134,11 @@ struct Recording: Identifiable {
 @MainActor
 final class RecordingsStore: ObservableObject {
     @Published private(set) var items: [Recording] = []
+    @Published private(set) var sessions: [DataSessionItem] = []
 
     func refresh() {
         RecordingFiles.deleteOld()
+        sessions = DataSessionItem.all()
         let keys: [URLResourceKey] = [.creationDateKey, .fileSizeKey]
         let files = (try? FileManager.default.contentsOfDirectory(at: RecordingFiles.folder, includingPropertiesForKeys: keys)) ?? []
         items = files.filter { $0.pathExtension == "mp4" }.compactMap { url in
@@ -152,6 +155,11 @@ final class RecordingsStore: ObservableObject {
 
     func delete(_ item: Recording) {
         try? FileManager.default.removeItem(at: item.url)
+        refresh()
+    }
+
+    func delete(_ session: DataSessionItem) {
+        try? FileManager.default.removeItem(at: session.dir)
         refresh()
     }
 }
@@ -216,6 +224,8 @@ struct RecordingsView: View {
     @State private var source: Source = .phone
     @State private var showDeveloperTests = false
     @State private var pendingDelete: RecordingVersion?
+    @State private var pendingSessionDelete: DataSessionItem?
+    @State private var shareURL: URL?
 
     private enum Source: String, CaseIterable {
         case phone = "iPhone"
@@ -242,6 +252,7 @@ struct RecordingsView: View {
                 }
                 if source == .phone {
                     phoneLibrary
+                    dataLibrary
                 } else {
                     laptopLibrary
                 }
@@ -258,6 +269,18 @@ struct RecordingsView: View {
         .background(GlassGuardPalette.background.ignoresSafeArea())
         .onAppear { store.refresh() }
         .refreshable { store.refresh() }
+        .sheet(item: Binding(get: { shareURL.map(ShareItem.init) }, set: { shareURL = $0?.url })) { item in
+            ShareSheet(items: [item.url])
+        }
+        .alert("Delete data session?", isPresented: Binding(
+            get: { pendingSessionDelete != nil },
+            set: { if !$0 { pendingSessionDelete = nil } }
+        ), presenting: pendingSessionDelete) { session in
+            Button("Delete session", role: .destructive) { store.delete(session) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This removes the original clip and its session log from this iPhone.")
+        }
         .alert("Delete recording?", isPresented: Binding(
             get: { pendingDelete != nil },
             set: { if !$0 { pendingDelete = nil } }
@@ -310,6 +333,43 @@ struct RecordingsView: View {
                 .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 14))
             }
         }
+    }
+
+    private var dataLibrary: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Data collection").font(.headline).accessibilityAddTraits(.isHeader)
+            if store.sessions.isEmpty {
+                Text("Choose Record only in the Stream tab to capture training data.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(store.sessions) { session in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(session.log?.place ?? session.dir.lastPathComponent).font(.subheadline.weight(.semibold))
+                        Text(sessionDetails(session)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { shareURL = DataSessions.zip(session.dir) } label: {
+                        Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Export session ZIP")
+                    Button(role: .destructive) { pendingSessionDelete = session } label: {
+                        Image(systemName: "trash").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Delete session")
+                }
+                .buttonStyle(.plain)
+                .padding(10)
+                .background(GlassGuardPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+    }
+
+    private func sessionDetails(_ s: DataSessionItem) -> String {
+        let length = s.log?.duration_s.map { String(format: "%d:%02d", Int($0) / 60, Int($0) % 60) } ?? "…"
+        let size = ByteCountFormatter.string(fromByteCount: Int64(s.bytes), countStyle: .file)
+        let who = s.log.map { "\($0.wearer)" + ($0.people_in_clip.isEmpty ? "" : " · with \($0.people_in_clip.joined(separator: ", "))") } ?? ""
+        return "\(s.log?.date ?? "") · \(who) · \(length) · \(size) · deleted in \(s.daysLeft) d"
     }
 
     private func libraryIntro(icon: String, title: String, detail: String) -> some View {
@@ -420,4 +480,11 @@ private struct RecordingSessionCard: View {
             .accessibilityLabel("Delete \(version.title)")
         }
     }
+}
+
+
+/// Wraps a URL so it can drive a .sheet(item:).
+struct ShareItem: Identifiable {
+    let url: URL
+    var id: URL { url }
 }
