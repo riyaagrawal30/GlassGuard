@@ -2,7 +2,9 @@
 //
 // In plain words: for every camera frame,
 //   1. find what to hide with Apple's built-in detectors (Vision, part of iOS):
-//        People  -> faces            Text / Plates -> text regions (signs, plate characters)
+//        People -> faces (except recognized guests)
+//        Text   -> every line of text is READ, and only license plates, street signs and
+//                  building names are kept (SensitiveText.swift); other text stays clear
 //   2. blur those boxes (mosaic + soft blur, like pipeline/blur.py), and KEEP blurring each one
 //      for half a second after it was last seen, so a frame where the detector misses (a turn
 //      of the head, motion blur) doesn't flash the face or sign unblurred,
@@ -15,10 +17,10 @@
 // doubt stays blurred.
 //
 // This is a stand-in: the team's own detectors (detectors/*.py) run on the laptop. Converted
-// to Apple's model format (Core ML) they can replace Vision here. Screens and location are
-// laptop-only for now.
+// to Apple's model format (Core ML) they can replace Vision here.
 
 import CoreImage
+import CoreML
 import CoreVideo
 import QuartzCore
 import Vision
@@ -55,6 +57,24 @@ final class PhoneBlurPipeline {
     /// Recent checked faces (similarity to the closest guest, and whether shown), for the developer check.
     private var checked: [(score: Float, shown: Bool)] = []
     var logMatches = false
+    /// Keep the lines read in the latest frame and their kind (developer self-test).
+    var logText = false
+    private(set) var lastLines: [(String, TextKind)] = []
+    /// How long each step of a frame took (developer checks; only kept while logText is on).
+    private var stageMs: [String: [Double]] = [:]
+    private func stage(_ name: String, since t: CFTimeInterval) {
+        guard logText else { return }
+        let ms = (CACurrentMediaTime() - t) * 1000
+        lock.lock(); stageMs[name, default: []].append(ms); lock.unlock()
+    }
+    /// "step p50/p95 ms" for each step since the last call, then clears them.
+    func takeStages() -> String {
+        lock.lock(); let all = stageMs; stageMs = [:]; lock.unlock()
+        return all.keys.sorted().map { name in
+            let v = all[name]!.sorted()
+            return "\(name) \(Int(v[v.count / 2]))/\(Int(v[min(v.count - 1, v.count * 95 / 100)]))"
+        }.joined(separator: ", ")
+    }
     private var loggedError = false
     private var heldFrameSize = CGSize.zero
     private var framesWithFaces = 0, framesWithText = 0
@@ -80,7 +100,12 @@ final class PhoneBlurPipeline {
         // With guests, also find the eyes, nose and mouth (needed to recognize a face).
         let faceMarks = VNDetectFaceLandmarksRequest(), faceRects = VNDetectFaceRectanglesRequest()
         let faces: VNRequest = recognize ? faceMarks : faceRects
-        let text = VNDetectTextRectanglesRequest()
+        // Read the text (not just find it), so only plates, street signs and building names are blurred.
+        // "Fast" reading keeps up with 30 fps; corrections are off because plates aren't words.
+        let text = VNRecognizeTextRequest()
+        text.recognitionLevel = .fast
+        text.usesLanguageCorrection = false
+        text.minimumTextHeight = 0.012   // small, far-away plates and signs too
         var guestBoxes: [CGRect] = []
         var requests: [VNRequest] = []
         if hideFaces { requests.append(faces) }
@@ -88,6 +113,7 @@ final class PhoneBlurPipeline {
         if !requests.isEmpty {
             do {
                 try VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform(requests)
+                stage("read + faces", since: start)
                 // Vision's boxes are 0-1, origin bottom-left, which matches Core Image's coordinates.
                 func rects(_ obs: [VNDetectedObjectObservation], margin: CGFloat) -> [CGRect] {
                     obs.map {
@@ -102,7 +128,12 @@ final class PhoneBlurPipeline {
                     faceResults = rest
                 }
                 let faceBoxes = rects(faceResults, margin: faceMargin)
-                let textBoxes = hideText ? rects(text.results ?? [], margin: textMargin) : []
+                var textBoxes: [CGRect] = []
+                if hideText {
+                    let t = CACurrentMediaTime()
+                    textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
+                    stage("plates + rules", since: t)
+                }
                 found = faceBoxes + textBoxes
                 lock.lock()
                 if !faceBoxes.isEmpty || !guestBoxes.isEmpty { framesWithFaces += 1 }
@@ -132,12 +163,110 @@ final class PhoneBlurPipeline {
         for box in guestBoxes { held.removeAll { Self.overlap($0.box, box) > 0.5 } }
         let boxes = held.map(\.box)
 
+        let blurStart = CACurrentMediaTime()
         let safe = status == "ok" ? blurBoxes(image, boxes) : blurAll(image)
         guard let buffer = render(safe, size: extent.size) else { return nil }
+        stage("blur + draw", since: blurStart)
         let ms = (CACurrentMediaTime() - start) * 1000
         record(ms: ms, failed: status != "ok")
         return Output(buffer: buffer, image: safe, status: status, found: found.count, boxes: boxes.count,
                       guestsShown: status == "ok" ? guestBoxes.count : 0, ms: ms)
+    }
+
+    // MARK: - Text: plates, street signs, building names
+
+    struct DetectorFailed: Error {}
+    /// The careful reader starts at most this often, and its boxes last `carefulHold`, so there's
+    /// no gap between readings. Apple's text reader does one reading at a time, so the frame
+    /// after a careful start waits for it (~70 ms instead of ~15 ms): back to back it slowed
+    /// every frame, at 0.6 s it costs about one late frame in 18.
+    let carefulEvery = 0.6
+    let carefulHold = 1.0
+    private let carefulQueue = DispatchQueue(label: "glassguard.careful-text", qos: .utility)
+    private var carefulBusy = false
+    private var lastCarefulStart: CFTimeInterval = 0
+    /// Made once and reused (only on carefulQueue): setting one up each time stalled a frame.
+    private lazy var carefulRequest: VNRecognizeTextRequest = {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.minimumTextHeight = 0.012
+        Self.useCPU(request)
+        return request
+    }()
+    private var careful: (boxes: [CGRect], until: CFTimeInterval, size: CGSize) = ([], 0, .zero)
+    private(set) var lastPlates = 0
+
+    /// The boxes (with margin) of the text to blur in this frame, from three sources:
+    ///   1. this frame's fast reading, judged by SensitiveText (with split lines joined), plus any
+    ///      line read in a spot that's still blurred (so a misread doesn't unblur it),
+    ///   2. the plate detector (finds plates by their look, readable or not),
+    ///   3. the latest careful reading, run alongside every 0.6 s (~60 ms a pass, on the CPU): it
+    ///      reads signs the fast reader garbles ("Schuster 8fvd").
+    /// Throws if the plate detector fails, so the frame is fully blurred (fail closed).
+    private func sensitiveText(_ observations: [VNRecognizedTextObservation], pixels: CVPixelBuffer,
+                               image: CIImage, now: CFTimeInterval) throws -> [CGRect] {
+        let extent = image.extent
+        func pad(_ r: CGRect, _ margin: CGFloat) -> CGRect { r.insetBy(dx: -r.width * margin, dy: -r.height * margin) }
+        let read = observations.map {
+            SensitiveText.Line(text: $0.topCandidates(1).first?.string ?? "",
+                               box: VNImageRectForNormalizedRect($0.boundingBox, Int(extent.width), Int(extent.height)))
+        }
+        var kinds = SensitiveText.classify(lines: read)
+        let stillHeld = held.filter { $0.until >= now }.map(\.box)
+        var boxes: [CGRect] = []
+        for i in read.indices {
+            let padded = pad(read[i].box, textMargin)
+            if !kinds[i].hide, stillHeld.contains(where: { Self.overlap($0, padded) > 0.3 }) { kinds[i] = .seenBefore }
+            if kinds[i].hide { boxes.append(padded) }
+        }
+
+        guard let plates = PlateDetector.shared.plates(in: image) else { throw DetectorFailed() }
+        boxes += plates.map { pad($0, textMargin) }
+
+        lock.lock()
+        if careful.size == extent.size && careful.until >= now { boxes += careful.boxes }
+        let start = !carefulBusy && now - lastCarefulStart >= carefulEvery
+        if start { carefulBusy = true; lastCarefulStart = now }
+        lastPlates = plates.count
+        if logText { lastLines = zip(read, kinds).map { ($0.text, $1) } + plates.map { _ in ("[plate detector]", TextKind.plate) } }
+        lock.unlock()
+        if start { readCarefully(pixels, size: extent.size) }
+        return boxes
+    }
+
+    /// Runs a Vision request on the CPU only. The careful reader uses this so it leaves the
+    /// Neural Engine and GPU to the frame's own steps (face finder, plate detector).
+    static func useCPU(_ request: VNRequest) {
+        guard let stages = try? request.supportedComputeStageDevices else { return }
+        for (stage, devices) in stages {
+            if let cpu = devices.first(where: { if case .cpu = $0 { return true } else { return false } }) {
+                request.setComputeDevice(cpu, for: stage)
+            }
+        }
+    }
+
+    /// One careful reading of a frame on its own thread; its sensitive boxes are used by the
+    /// following frames for `carefulHold` (and from then on stay blurred while seen, via `held`).
+    private func readCarefully(_ pixels: CVPixelBuffer, size: CGSize) {
+        carefulQueue.async { [weak self] in
+            guard let self else { return }
+            let request = self.carefulRequest
+            var boxes: [CGRect] = []
+            if (try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])) != nil {
+                let read = (request.results ?? []).map {
+                    SensitiveText.Line(text: $0.topCandidates(1).first?.string ?? "",
+                                       box: VNImageRectForNormalizedRect($0.boundingBox, Int(size.width), Int(size.height)))
+                }
+                for (line, kind) in zip(read, SensitiveText.classify(lines: read)) where kind.hide {
+                    boxes.append(line.box.insetBy(dx: -line.box.width * self.textMargin, dy: -line.box.height * self.textMargin))
+                }
+            }
+            self.lock.lock()
+            self.careful = (boxes, CACurrentMediaTime() + self.carefulHold, size)
+            self.carefulBusy = false
+            self.lock.unlock()
+        }
     }
 
     // MARK: - Guests

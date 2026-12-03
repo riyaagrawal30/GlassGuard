@@ -62,7 +62,7 @@ If anything fails, the reason is written under the preview.
 ## Blurring on the phone
 
 `PhoneBlur.swift` is the phone's version of `pipeline/pipeline.py`:
-- **Detect:** Apple's built-in Vision detectors find **faces** (People) and **text regions** (Text / Plates) in every frame.
+- **Detect:** there are two Hide buttons. **People** blurs faces (Apple's Vision face finder), except scanned guests. **Text** blurs only license plates, street signs and building names (see "Text filter" below); all other text stays clear.
 - **Blur:** those boxes get the same mosaic-plus-soft-blur look as the laptop, with extra margin (30% around faces for hair, ears and chin; 15% around text).
 - **Hold:** each box keeps being blurred for **0.5 s** after it was last detected, so a frame where the detector misses (a head turn, motion blur) doesn't flash a face or sign. It's a simple stand-in for the tracker the faces lead is building.
 - **Fail closed:** if detection errors or takes over **150 ms**, the whole frame is blurred.
@@ -72,6 +72,30 @@ If anything fails, the reason is written under the preview.
 **Measured on an iPhone 18 Pro (portrait version, before the switch to landscape):** 7–11 ms per frame typical, 12–20 ms at the slow end, at 28–30 fps, with 0 frames needing the fail-closed blur. A picture with "MAIN ST" and "ABC 1234" had both lines found and blurred, in 4 ms.
 
 This is a stand-in: the team's own detectors (`detectors/*.py`) run on the laptop. Converted to Apple's model format (Core ML), they can replace Vision here.
+
+## Text filter (plates, street signs, building names)
+
+The Text button blurs only text that gives away where you are or whose car it is. Shirts, menus, prices, phone screens and "OPEN" signs stay clear. Each frame:
+
+1. **Read:** Apple's fast text reader (Vision, `.fast`) reads every line (~5–8 ms).
+2. **Judge each line** (`SensitiveText.swift`, hand-written rules):
+   - **plate:** 5–8 capital letters and digits mixed, like "ABC 1234" or "7XYZ123". It allows for the reader's usual slips ("&BC1234", "IbC1234") and finds a plate inside a longer line;
+   - **street sign:** a street word ("MAIN ST", "Baltimore Ave") or a route ("I-95", "US 1", "EXIT 27");
+   - **building name:** a building word ("McKeldin Library", "Van Munching Hall") or a local place from `localPlaces`.
+   Words the reader splits apart ("Lake" + "Ave") are joined back when they sit side by side.
+3. **Plate detector:** a pretrained YOLOv8 plate model (`PlateDetector.swift`, the same model as the laptop's `detectors/plates.py`) boxes every plate by how it looks, even one too small or blurry to read (~2–4 ms).
+4. **Careful reader:** every 0.6 s Apple's slower, more accurate reader rereads the frame on the CPU and adds what the fast reader garbled; its boxes last 1 s.
+5. **Stays blurred:** a line read in a spot that is already blurred stays blurred, so one misread frame doesn't uncover a sign. If the plate detector fails, the frame is fully blurred (fail closed).
+
+**Tested (Dec 3, iPhone 18 Pro):**
+- **Picture self-test:** all 7 sensitive lines plus a drawn plate were blurred and all 5 ordinary lines stayed clear, at 64 px and 30 px. The rules also pass 80 cases on the Mac, including misreads from the live runs.
+- **Live, plate photos on a laptop screen:** most plates were blurred in nearly every frame (9JR1205, RNK4919, SZT 144, ABC1234…).
+- **Not tested yet:** street signs and building names with the real camera, real plates outdoors, and false blurs in an everyday scene.
+- **Known issue:** with Text on, the phone stream runs at about **20 fps** (30 before). Apple's text reader and the plate detector share the Neural Engine, and the careful reader holds up one frame in ~18. Next fix: run the plate detector on the GPU alongside the reader, and reread only where text was found.
+
+**The plate model** (`ios/GlassGuard/PlatesYOLO.mlpackage`, 6 MB) stays out of git. Build it with `ios/tools/make_plate_model.py`; the commands are at the top of that file. It comes from huggingface.co/ml-debi/yolov8-license-plate-detection. That page says MIT, but the file's own metadata says Ultralytics AGPL-3.0: fine for a class project, worth checking before any other use. Without the file the app still runs, and plates are then only caught by reading them.
+
+**Next: training data.** The rules are a first version. Label the text boxes in Record-only clips as plate / street sign / building name / other, then train a small classifier on the words plus each box's size and place. The rules give it a baseline to beat.
 
 ## Guest recognition (who is NOT blurred)
 
@@ -142,9 +166,12 @@ With **Save a copy** on:
 |---|---|
 | `GlassGuardApp.swift` | Starts the app with its two tabs, and runs the 14-day clean-up on every launch. |
 | `StreamView.swift` | The Stream tab (source picker, preview with flip button, Live / Private test, Go live with confirmation) and the ⚙︎ settings sheet. |
-| `PhoneBlur.swift` | Blurring on the phone: Vision faces + text, mosaic blur, fail-closed (150 ms budget), recognized guests left clear. |
+| `PhoneBlur.swift` | Blurring on the phone: Vision faces + text, mosaic blur, fail-closed (150 ms budget), recognized guests left clear, and the Text filter's three sources (fast reader, plate detector, careful reader). |
+| `SensitiveText.swift` | Decides which lines of text to blur: plates, street signs and building names; everything else stays clear. |
+| `PlateDetector.swift` | Finds license plates by how they look with a YOLOv8 model (Core ML). |
+| `PlatesYOLO.mlpackage` (not in git) | The plate model, made by `ios/tools/make_plate_model.py`. |
 | `DataSessions.swift` | Record only: session folders, `session.json`, the session log form, .zip export. |
-| `HideAndGuests.swift` | The Hide buttons and the guest face scan (3 pictures → faceprints), with guests kept in memory only. |
+| `HideAndGuests.swift` | The two Hide buttons (People, Text) and the guest face scan (3 pictures → faceprints), with guests kept in memory only. |
 | `GuestRecognition.swift` | Guest recognition: lines up each face and turns it into a faceprint with SFace (Core ML), then compares it with the guests'. |
 | `SFace.mlpackage` (not in git) | The face-recognition model, made by `ios/tools/make_face_model.py`. |
 | `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Keeps the delay low: skips frames once ~0.5 s is queued, lowers the bitrate on a slow network, measures the phone delay. |
@@ -197,7 +224,8 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-twitch-test` | Phone camera → Twitch in Test mode, with the key saved on the phone |
 | `-glassguard-log-delays` | Log the phone-delay / encoder / bitrate / queue line every second instead of every 5 s |
 | `-glassguard-laptop-test` | The laptop's moving **test picture** (not its camera) → Twitch in Test mode |
-| `-glassguard-blur-selftest` | Runs the phone blur on a picture with known text and logs what it found |
+| `-glassguard-blur-selftest` | Runs the phone blur on a picture with 12 known lines and a drawn plate (big and small text). Logs each line, its kind, what was missed or wrongly blurred, and the time per frame and per reader |
+| `-glassguard-text-check [s]` | Back camera: for s seconds (default 40), logs every 2 s each line read, whether it's blurred and why, and the time each step of a frame took. Frames stay in memory; nothing is saved or streamed |
 | `-glassguard-record-only` | Record only with a test session log (use with `-glassguard-stop-after <s>`) |
 | `-glassguard-front-check` | With someone facing the front camera: tries every front-camera mode and logs which rotation makes the face upright (frames checked in memory, nothing saved) |
 | `-glassguard-start-front` | Start on the front camera (to check its frames come out 1280×720) |

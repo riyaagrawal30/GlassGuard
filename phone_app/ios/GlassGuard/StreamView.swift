@@ -134,7 +134,7 @@ struct StreamView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(source == .phone
-                 ? "Anyone can watch your channel. The phone blurs faces (except recognized guests) and text. Screens and location aren't covered on the phone yet."
+                 ? "Anyone can watch your channel. The phone blurs faces (except recognized guests) and the text of license plates, street signs and building names."
                  : "Anyone can watch your channel. The laptop blurs what you chose to hide.")
         }
     }
@@ -166,15 +166,15 @@ struct StreamView: View {
                 label = "Camera unavailable"
             } else if direct.mode == .recordOnly {
                 label = "Original recording"
-            } else if hide.hidden.isDisjoint(with: [.people, .plates, .text]) {
+            } else if hide.hidden.isEmpty {
                 label = "Phone filters off"
             } else {
                 label = "Phone filters selected"
             }
         } else if source != .laptop || laptop.server?.reachable != true {
             label = "Protection unavailable"
-        } else if hide.hidden.isDisjoint(with: [.plates, .text]) {
-            label = "Text and plate filters off"
+        } else if !hide.hidden.contains(.text) {
+            label = "Text filter off"
         } else {
             label = "Laptop filters selected"
         }
@@ -407,6 +407,7 @@ struct StreamView: View {
     //   -glassguard-log-delays                          log the phone delay / bitrate line every second
     //   -glassguard-midstream-scan                      PRIVATE Twitch test on the front camera; after 6 s scans
     //                                                   whoever faces it as a guest mid-stream, logs, stops at 30 s
+    //   -glassguard-text-check [s]                      back camera: every 2 s logs the text lines read and which are blurred
     //   -glassguard-faceid-check [s]                    scan whoever faces the front camera as a guest, then
     //                                                   log for s seconds how often they're recognized
     //   -glassguard-record   -glassguard-flip-after <s>   -glassguard-stop-after <s>
@@ -452,6 +453,10 @@ struct StreamView: View {
         } else if args.contains("-glassguard-midstream-scan") {
             source = .phone
             run = { await direct.attachCamera(); await runMidstreamScanCheck() }
+        } else if args.contains("-glassguard-text-check") {
+            source = .phone
+            let seconds = value("-glassguard-text-check").flatMap(Double.init) ?? 40
+            run = { await direct.attachCamera(); await runTextCheck(seconds: seconds) }
         } else if args.contains("-glassguard-faceid-check") {
             source = .phone
             let seconds = value("-glassguard-faceid-check").flatMap(Double.init) ?? 40
@@ -523,6 +528,29 @@ extension StreamView {
         // A Private test keeps its guests (so you can test, then go live); a live stream deletes them.
         print("[GlassGuard] midstream check: done, \(guests.guests.count) guest(s) kept after the private test")
         guests.clear()
+    }
+
+    /// Developer check for the Text filter with the real camera (back camera; point it at signs,
+    /// plates, shirts, menus). Every 2 s logs each line read in the latest frame and whether it's
+    /// blurred. Frames are only looked at in memory; nothing is saved or streamed.
+    func runTextCheck(seconds: Double) async {
+        if direct.usingFrontCamera { direct.flipCamera(); try? await Task.sleep(nanoseconds: 1_500_000_000) }
+        direct.showViewers = true   // frames go through the blur
+        direct.sink.blur.logText = true
+        direct.sink.blur.resetStats()
+        var elapsed = 0.0
+        while elapsed < seconds {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            elapsed += 2
+            let s = direct.sink.blur.stats()
+            let lines = direct.sink.blur.lastLines.map { "\($0.1.hide ? "BLUR" : "clear") \"\($0.0)\" (\($0.1.rawValue))" }
+            print("[GlassGuard] text check \(Int(elapsed))s: \(s.frames) frames, blur p50 \(Int(s.p50)) ms p95 \(Int(s.p95)) ms, "
+                  + "sensitive text in \(s.withText) [\(direct.sink.blur.takeStages()) ms] | "
+                  + (lines.isEmpty ? "no text" : lines.joined(separator: " · ")))
+            direct.sink.blur.resetStats()
+        }
+        direct.sink.blur.logText = false
+        print("[GlassGuard] text check: done")
     }
 
     /// Developer check for guest recognition. Uses the front camera: scans the first face it sees

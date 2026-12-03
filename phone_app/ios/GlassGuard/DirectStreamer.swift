@@ -14,6 +14,7 @@
 //   Record only      no Twitch: saves the ORIGINAL video + a session log, for training data
 
 import AVFoundation
+import Vision
 import SwiftUI
 
 /// Twitch's ingest over RTMPS (encrypted) on port 443: the stream key isn't sent in the clear,
@@ -177,10 +178,10 @@ final class DirectStreamer: ObservableObject {
         detail = keySet ? "Stream key saved in this iPhone's Keychain." : "Stream key removed."
     }
 
-    /// The Hide buttons: People -> faces; Text or Plates -> text regions (plates are text to Vision).
+    /// The Hide buttons: People -> faces (except guests); Text -> plates, street signs, building names.
     func setHide(_ hidden: Set<HideCategory>) {
         sink.blur.hideFaces = hidden.contains(.people)
-        sink.blur.hideText = hidden.contains(.text) || hidden.contains(.plates)
+        sink.blur.hideText = hidden.contains(.text)
     }
 
     /// Scanned guests: faces that match them are left clear (Phone source).
@@ -451,18 +452,40 @@ final class DirectStreamer: ObservableObject {
         await startRecordOnly(place: "Developer test", wearer: "self-test", people: [], notes: "automatic test")
     }
 
-    /// Run known pictures (text like a street sign and a plate) through the same steps as camera
-    /// frames: the camera's frame conversion, then the blur. Reports what was found.
+    /// Run a known picture through the same steps as camera frames (the camera's frame conversion,
+    /// then the blur) and report which lines were read, what kind each is, and what got blurred.
+    /// 7 lines plus one drawn plate should be blurred (plates, street signs, building names) and 5 left clear. Drawn
+    /// twice: big (close) and small (far away).
     func runBlurSelfTest() {
-        for (name, size) in [("wide 1920x1080", CGSize(width: 1920, height: 1080)),
-                             ("upright 1080x1920", CGSize(width: 1080, height: 1920))] {
+        let lines: [(String, Bool)] = [
+            ("ABC 1234", true), ("7XYZ123", true), ("MAIN ST", true), ("Baltimore Ave", true), ("I-95", true),
+            ("McKeldin Library", true), ("VAN MUNCHING HALL", true),
+            ("OPEN", false), ("COFFEE $3.50", false), ("HELLO WORLD", false), ("Sale 50% off", false), ("Terps 2026", false),
+        ]
+        sink.blur.hideText = true
+        sink.blur.hideFaces = false
+        sink.blur.logText = true
+        defer { sink.blur.logText = false }
+        for (name, fontSize) in [("big", CGFloat(64)), ("small", CGFloat(30))] {
+            let size = CGSize(width: 1920, height: 1080)
             let format = UIGraphicsImageRendererFormat(); format.scale = 1
             let picture = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-                UIColor(white: 0.35, alpha: 1).setFill(); ctx.fill(CGRect(origin: .zero, size: size))
-                let big: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 90), .foregroundColor: UIColor.white]
-                // Kept near the middle so it survives the strip cut from an upright picture.
-                ("MAIN ST" as NSString).draw(at: CGPoint(x: size.width / 2 - 200, y: size.height / 2 - 140), withAttributes: big)
-                ("ABC 1234" as NSString).draw(at: CGPoint(x: size.width / 2 - 220, y: size.height / 2 + 20), withAttributes: big)
+                UIColor(white: 0.3, alpha: 1).setFill(); ctx.fill(CGRect(origin: .zero, size: size))
+                let font: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: fontSize), .foregroundColor: UIColor.white]
+                for (n, line) in lines.enumerated() {   // two columns, six rows
+                    let x = n < 7 ? size.width * 0.08 : size.width * 0.55
+                    let y = size.height * 0.08 + CGFloat(n < 7 ? n : n - 7) * size.height * 0.13
+                    (line.0 as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: font)
+                }
+                // One drawn license plate (white plate, dark border, state name) for the plate detector.
+                let plate = CGRect(x: size.width * 0.55, y: size.height * 0.74, width: fontSize * 5.2, height: fontSize * 2.6)
+                UIColor.white.setFill(); UIBezierPath(roundedRect: plate, cornerRadius: fontSize * 0.25).fill()
+                UIColor(white: 0.1, alpha: 1).setStroke()
+                let border = UIBezierPath(roundedRect: plate.insetBy(dx: 3, dy: 3), cornerRadius: fontSize * 0.2); border.lineWidth = 3; border.stroke()
+                let state: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: fontSize * 0.45), .foregroundColor: UIColor.systemRed]
+                ("MARYLAND" as NSString).draw(at: CGPoint(x: plate.minX + fontSize * 1.4, y: plate.minY + fontSize * 0.15), withAttributes: state)
+                let code: [NSAttributedString.Key: Any] = [.font: UIFont.monospacedSystemFont(ofSize: fontSize * 1.1, weight: .heavy), .foregroundColor: UIColor(white: 0.1, alpha: 1)]
+                ("8KD 472" as NSString).draw(at: CGPoint(x: plate.minX + fontSize * 0.35, y: plate.minY + fontSize * 0.8), withAttributes: code)
             }
             guard let cg = picture.cgImage else { continue }
             var buffer: CVPixelBuffer?
@@ -471,13 +494,56 @@ final class DirectStreamer: ObservableObject {
             guard let buffer else { continue }
             CIContext().render(CIImage(cgImage: cg), to: buffer)
             guard let frame = camera.landscapeFrame(buffer) else { continue }
-            sink.blur.hideText = true
             for _ in 0..<5 { _ = sink.blur.process(frame) }   // warm up
-            if let out = sink.blur.process(frame) {
-                print("[GlassGuard] blur self-test (\(name) -> \(CVPixelBufferGetWidth(frame))x\(CVPixelBufferGetHeight(frame))): "
-                      + "\(out.found) text box(es) found, \(out.boxes) blurred, status \(out.status), \(Int(out.ms)) ms "
-                      + "(picture has 2 lines of text)")
+            var times: [Double] = []
+            var last: PhoneBlurPipeline.Output?
+            for _ in 0..<20 { last = sink.blur.process(frame); times.append(last?.ms ?? 0) }
+            guard let out = last else { continue }
+            print("[GlassGuard]   frame times: \(times.map { Int($0) })")
+            times.sort()
+            let read = sink.blur.lastLines.filter { $0.0 != "[plate detector]" }
+            let plateBoxes = sink.blur.lastPlates
+            let blurred = read.filter { $0.1.hide }.map(\.0)
+            let expected = lines.filter(\.1).map(\.0) + ["8KD 472"]
+            let allowed = expected + ["MARYLAND"]   // the plate's state name: blurring it too is fine
+            // Compare ignoring case and the reader's usual I/1 mix-up ("I-95" read as "1-95").
+            func same(_ a: String, _ b: String) -> Bool {
+                func norm(_ x: String) -> String { x.uppercased().replacingOccurrences(of: "1-", with: "I-") }
+                return norm(a) == norm(b)
             }
+            let missed = expected.filter { e in !blurred.contains { same($0, e) } }
+            let wrong = blurred.filter { b in !allowed.contains { same($0, b) } }
+            print("[GlassGuard] text self-test (\(name), \(Int(fontSize)) px): read \(read.count) lines, blurred \(out.found), "
+                  + "status \(out.status), \(Int(times[times.count / 2])) ms median / \(Int(times.last!)) ms max")
+            for (line, kind) in read { print("[GlassGuard]   \(kind.hide ? "BLUR " : "clear") \"\(line)\" (\(kind.rawValue))") }
+            print("[GlassGuard]   plate detector: \(plateBoxes) box(es) (1 drawn plate)")
+            // How long Apple's slower, more careful reader takes on the same frame (for comparison).
+            var accurateTimes: [Double] = []
+            for _ in 0..<5 {
+                let careful = VNRecognizeTextRequest()
+                careful.recognitionLevel = .accurate
+                careful.usesLanguageCorrection = false
+                PhoneBlurPipeline.useCPU(careful)
+                let t0 = CACurrentMediaTime()
+                try? VNImageRequestHandler(cvPixelBuffer: frame, orientation: .up).perform([careful])
+                accurateTimes.append((CACurrentMediaTime() - t0) * 1000)
+            }
+            accurateTimes.sort()
+            print("[GlassGuard]   careful reader (CPU): \(Int(accurateTimes[2])) ms median, \(Int(accurateTimes.last!)) ms max")
+            var plateTimes: [Double] = [], fastTimes: [Double] = []
+            for _ in 0..<10 {
+                let t0 = CACurrentMediaTime()
+                _ = PlateDetector.shared.plates(in: CIImage(cvPixelBuffer: frame))
+                plateTimes.append((CACurrentMediaTime() - t0) * 1000)
+                let fast = VNRecognizeTextRequest(); fast.recognitionLevel = .fast; fast.usesLanguageCorrection = false
+                let t1 = CACurrentMediaTime()
+                try? VNImageRequestHandler(cvPixelBuffer: frame, orientation: .up).perform([fast])
+                fastTimes.append((CACurrentMediaTime() - t1) * 1000)
+            }
+            plateTimes.sort(); fastTimes.sort()
+            print("[GlassGuard]   plate detector alone: \(Int(plateTimes[5])) ms median | fast reader alone: \(Int(fastTimes[5])) ms median")
+            print("[GlassGuard]   should blur but didn't: \(missed.isEmpty ? "none" : missed.joined(separator: ", "))"
+                  + " | blurred but shouldn't: \(wrong.isEmpty ? "none" : wrong.joined(separator: ", "))")
         }
     }
 }
