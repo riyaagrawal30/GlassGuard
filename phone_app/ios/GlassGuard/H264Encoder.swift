@@ -1,6 +1,6 @@
 // Compresses camera frames to H.264 with the iPhone's hardware video encoder. Owner: Aryan.
 //
-// In plain words: raw camera frames are huge (about 3.5 MB each at 720 x 1280). This hands
+// In plain words: raw camera frames are huge (about 3.5 MB each at 1280 x 720). This hands
 // them to Apple's VideoToolbox, which uses the phone's video chip to squeeze them into
 // H.264, the format Twitch and Kick expect, at about 2.5 Mbit/s. Settings match what the
 // platforms ask for: a keyframe every 2 seconds, no B-frames (frames are never reordered).
@@ -24,7 +24,7 @@ final class H264Encoder {
     private let width: Int32
     private let height: Int32
 
-    init(width: Int32 = 720, height: Int32 = 1280, fps: Int = 30, bitRate: Int = 2_500_000) {
+    init(width: Int32 = 1280, height: Int32 = 720, fps: Int = 30, bitRate: Int = 2_500_000) {
         self.width = width
         self.height = height
         var made: VTCompressionSession?

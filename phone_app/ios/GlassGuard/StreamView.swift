@@ -334,6 +334,9 @@ struct StreamView: View {
         } else if args.contains("-glassguard-record-only") {
             source = .phone
             run = { await direct.attachCamera(); await direct.runRecordOnlyTest() }
+        } else if args.contains("-glassguard-front-check") {
+            source = .phone
+            run = { await direct.attachCamera(); direct.camera.runFrontCameraCheck() }
         } else if args.contains("-glassguard-blur-selftest") {
             source = .phone
             run = { direct.runBlurSelfTest() }

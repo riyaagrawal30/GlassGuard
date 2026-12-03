@@ -38,12 +38,13 @@ If anything fails, the reason is written under the preview.
 
 `PhoneBlur.swift` is the phone's version of `pipeline/pipeline.py`:
 - **Detect:** Apple's built-in Vision detectors find **faces** (People) and **text regions** (Text / Plates) in every frame.
-- **Blur:** those boxes get the same mosaic-plus-soft-blur look as the laptop.
+- **Blur:** those boxes get the same mosaic-plus-soft-blur look as the laptop, with extra margin (30% around faces for hair, ears and chin; 15% around text).
+- **Hold:** each box keeps being blurred for **0.5 s** after it was last detected, so a frame where the detector misses (a head turn, motion blur) doesn't flash a face or sign. It's a simple stand-in for the tracker the faces lead is building.
 - **Fail closed:** if detection errors or takes over **150 ms**, the whole frame is blurred.
 - Only the blurred frames go to Twitch and the blurred copy.
 - The preview's **👁 Viewers see** button shows the blurred output; tap it to switch to the plain camera.
 
-**Measured on an iPhone 18 Pro:** 7–11 ms per frame typical, 12–20 ms at the slow end, at 28–30 fps, with 0 frames needing the fail-closed blur. A picture with "MAIN ST" and "ABC 1234" had both lines found and blurred, in 4 ms.
+**Measured on an iPhone 18 Pro (portrait version, before the switch to landscape):** 7–11 ms per frame typical, 12–20 ms at the slow end, at 28–30 fps, with 0 frames needing the fail-closed blur. A picture with "MAIN ST" and "ABC 1234" had both lines found and blurred, in 4 ms.
 
 This is a stand-in: the team's own detectors (`detectors/*.py`) run on the laptop. Converted to Apple's model format (Core ML), they can replace Vision here. Guests aren't unblurred on the phone yet; that needs the faces model.
 
@@ -57,7 +58,7 @@ Each session is one folder, in the layout `data/README.md` asks for:
 
 ```
 2026-12-02_18-40-03_mckeldin-library/
-  clip.mp4        original video: 720×1280, 30 fps, H.264 (same as the stream, unblurred)
+  clip.mp4        original video: 1280×720, 30 fps, H.264 (same as the stream, unblurred)
   session.json    session_id, date, start/end time, duration, place, wearer, people_in_clip,
                   consent_confirmed, notes, device, camera (back / front / both), resolution, fps, codec, app
 ```
@@ -86,6 +87,11 @@ With **Save a copy** on:
 - **Laptop webcam source** (simulator → laptop server): the app found the laptop and started its camera, recording and stream, then stopped them all. The laptop saved blurred.mp4 + original.mp4, both H.264.
 - **A network that blocks replies:** the app now gives up after 10 s with "No answer from the server while doing the handshake", instead of waiting forever.
 
+**Landscape version (Dec 3, iPhone 18 Pro):**
+- Blur self-test: text found in both a wide and an upright picture after conversion to 1280×720.
+- A recording that flipped cameras saved **1280×720**. The back camera (held upright) gave the middle strip; the front camera gave its full wide view.
+- Private Twitch test with flips: **22–28 fps, 0 skipped**, blur 13–14 ms per frame (p95 22–24 ms), **0 fail-closed frames**. Text was found in 103 frames and faces in 74.
+
 ## How it works (files in `ios/GlassGuard/`)
 
 | File | What it does |
@@ -96,7 +102,7 @@ With **Save a copy** on:
 | `DataSessions.swift` | Record only: session folders, `session.json`, the session log form, .zip export. |
 | `HideAndGuests.swift` | The Hide buttons and the guest face scan, with guests kept in memory only. |
 | `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Skips frames (instead of queueing them) on a slow network. |
-| `FrameSources.swift` | The phone camera, back or front. `flip()` swaps cameras mid-stream and keeps portrait 720×1280, not mirrored. |
+| `FrameSources.swift` | The phone camera, back or front. `flip()` swaps cameras mid-stream. Every frame leaves as **landscape 1280×720** (16:9), upright, level and not mirrored. **Both cameras** follow how you hold the phone (Apple's RotationCoordinator gives each camera its *own* correct angle; the front camera needs a different one from the back camera). Both capture their **full 4:3 picture (1920×1440)**. Held upright, that's 1440 wide and the middle 16:9 strip is used (a third wider than a 16:9 mode). Held sideways, the full width is used. |
 | `H264Encoder.swift` | The iPhone's hardware video encoder (VideoToolbox): H.264, 30 fps, 2.5 Mbit/s, a keyframe every 2 s. |
 | `RTMPPublisher.swift` | A minimal RTMP/RTMPS client, the protocol OBS uses, written on Apple's networking. |
 | `Recordings.swift` | Saving copies (`StreamRecorder`), the Recordings tab, and the 14-day clean-up. |
@@ -146,5 +152,7 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-laptop-test` | The laptop's moving **test picture** (not its camera) → Twitch in Test mode |
 | `-glassguard-blur-selftest` | Runs the phone blur on a picture with known text and logs what it found |
 | `-glassguard-record-only` | Record only with a test session log (use with `-glassguard-stop-after <s>`) |
+| `-glassguard-front-check` | With someone facing the front camera: tries every front-camera mode and logs which rotation makes the face upright (frames checked in memory, nothing saved) |
+| `-glassguard-start-front` | Start on the front camera (to check its frames come out 1280×720) |
 | `-glassguard-scan-check` | Opens and closes the guest scan, and logs whether the camera view stays connected |
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |

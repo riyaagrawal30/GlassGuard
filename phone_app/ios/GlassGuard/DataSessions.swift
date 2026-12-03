@@ -1,7 +1,7 @@
 // "Record only": data collection for training the models. Owner: Aryan.
 //
 // In plain words: records the ORIGINAL camera video (no Twitch, no blur, because the models
-// need to learn from real frames) at the same settings as the stream (720 x 1280, 30 fps,
+// need to learn from real frames) at the same settings as the stream (1280 x 720, 30 fps,
 // H.264), plus a session log, in the layout data/README.md asks for:
 //
 //   <session id>/                e.g. 2026-12-03_14-02-10_mckeldin-library
@@ -63,7 +63,7 @@ enum DataSessions {
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         let log = SessionLog(session_id: id, date: day.string(from: now), start_time: ISO8601DateFormatter().string(from: now),
                              place: place, wearer: wearer, people_in_clip: people, consent_confirmed: true, notes: notes,
-                             device: deviceModel(), camera: camera, resolution: "720x1280", fps: DirectStreamer.fps,
+                             device: deviceModel(), camera: camera, resolution: "\(PhoneCameraSource.outputWidth)x\(PhoneCameraSource.outputHeight)", fps: DirectStreamer.fps,
                              codec: "h264", file: "clip.mp4", app: "GlassGuard \(version) (\(build))")
         write(log, to: dir)
         return (dir, log)
