@@ -45,6 +45,12 @@ struct StreamView: View {
     @State private var askSessionLog = false   // Record only: session log before recording
 
     private var busy: Bool { direct.state.isBusy || laptop.state.isBusy }
+    /// Guests can be scanned before going live, and mid-stream on the Phone source (the stream
+    /// keeps going; the new guest stays blurred until they're added). Not during Record only
+    /// (nothing is blurred there) or a laptop stream (the laptop doesn't recognize guests yet).
+    private var canScanGuest: Bool {
+        !busy || (source == .phone && direct.state.isBusy && direct.mode != .recordOnly)
+    }
     private var state: DirectState { source == .laptop ? laptop.state : (source == .glasses ? .idle : direct.state) }
 
     private var statusDetail: String {
@@ -89,14 +95,15 @@ struct StreamView: View {
                 .layoutPriority(-1)
 
             if scanning {
-                GuestScanPanel { endScan() }
+                if busy { liveDuringScan }
+                GuestScanPanel(live: busy) { endScan() }
             } else {
                 if source != .glasses {
                     HideChips {
                         direct.setHide(hide.hidden)
                         if source == .laptop { Task { await laptop.applyHide(hide.laptopCategories) } }
                     }
-                    GuestsRow(canScan: !busy, phoneSource: source == .phone) { beginScan() }
+                    GuestsRow(canScan: canScanGuest, phoneSource: source == .phone) { beginScan() }
                     Divider()
                 }
 
@@ -280,6 +287,21 @@ struct StreamView: View {
         print("[GlassGuard] guests: scan started")
     }
 
+    /// Shown above the scan while streaming: the stream is still on, and can be ended from here.
+    private var liveDuringScan: some View {
+        HStack(spacing: 8) {
+            Pill(text: direct.mode == .live ? "● LIVE" : "Private test", color: direct.mode == .live ? .red : .orange)
+            Text("Still streaming. Viewers see the guest blurred until you add them.")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            Spacer(minLength: 4)
+            Button(direct.testMode ? "Stop test" : "End stream") {
+                endScan()
+                Task { await stopStream() }
+            }
+            .font(.caption.weight(.semibold)).buttonStyle(.bordered).tint(.red)
+        }
+    }
+
     private func endScan() {
         scanning = false
         switchTo(source)   // e.g. turn the phone camera off again for Laptop webcam / Meta glasses
@@ -382,6 +404,8 @@ struct StreamView: View {
     //   -glassguard-direct-selftest <rtmp url> <name>   phone camera -> a test receiver on the Mac
     //   -glassguard-twitch-test [url]                   phone camera -> Twitch, PRIVATE test, saved key
     //   -glassguard-laptop-test                         laptop's moving TEST picture -> Twitch, private test
+    //   -glassguard-midstream-scan                      PRIVATE Twitch test on the front camera; after 6 s scans
+    //                                                   whoever faces it as a guest mid-stream, logs, stops at 30 s
     //   -glassguard-faceid-check [s]                    scan whoever faces the front camera as a guest, then
     //                                                   log for s seconds how often they're recognized
     //   -glassguard-record   -glassguard-flip-after <s>   -glassguard-stop-after <s>
@@ -423,6 +447,9 @@ struct StreamView: View {
         } else if args.contains("-glassguard-front-check") {
             source = .phone
             run = { await direct.attachCamera(); direct.camera.runFrontCameraCheck() }
+        } else if args.contains("-glassguard-midstream-scan") {
+            source = .phone
+            run = { await direct.attachCamera(); await runMidstreamScanCheck() }
         } else if args.contains("-glassguard-faceid-check") {
             source = .phone
             let seconds = value("-glassguard-faceid-check").flatMap(Double.init) ?? 40
@@ -459,6 +486,43 @@ struct StreamView: View {
 }
 
 extension StreamView {
+    /// Developer check for adding a guest mid-stream: a PRIVATE Twitch test (nobody can watch)
+    /// on the front camera. After 6 s it opens the guest scan while streaming, scans whoever faces
+    /// the camera (same steps as the Scan button), adds them, and logs for 20 s whether the stream
+    /// kept going and the guest was shown. Then it stops the test; the guest is deleted.
+    func runMidstreamScanCheck() async {
+        if !direct.usingFrontCamera { direct.flipCamera(); try? await Task.sleep(nanoseconds: 1_500_000_000) }
+        direct.mode = .test   // developer checks never go public
+        await direct.runTwitchTest(url: twitchIngestURL)
+        guard direct.state == .live else { print("[GlassGuard] midstream check: stream didn't start: \(direct.detail)"); return }
+        try? await Task.sleep(nanoseconds: 6_000_000_000)
+        print("[GlassGuard] midstream check: \(direct.detail) | can scan while live: \(canScanGuest)")
+        beginScan()
+        var added = false
+        for _ in 0..<20 where !added {
+            switch await GuestScan.capture(camera: direct.camera) {
+            case let .success(face, prints): guests.add(face, prints: prints); added = true
+            case let .failure(problem):
+                print("[GlassGuard] midstream check: scan: \(problem)")
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+        endScan()
+        print("[GlassGuard] midstream check: guest \(added ? "added" : "NOT added") while \(direct.state == .live ? "still live" : "NOT live")")
+        direct.sink.blur.resetStats()
+        for second in stride(from: 2, through: 20, by: 2) {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let s = direct.sink.blur.stats()
+            print("[GlassGuard] midstream check \(second)s: \(direct.detail) | \(s.frames) frames, face in \(s.withFaces), "
+                  + "guest shown in \(s.withGuests), fully blurred \(s.failClosed)")
+            direct.sink.blur.resetStats()
+        }
+        await stopStream()
+        // A Private test keeps its guests (so you can test, then go live); a live stream deletes them.
+        print("[GlassGuard] midstream check: done, \(guests.guests.count) guest(s) kept after the private test")
+        guests.clear()
+    }
+
     /// Developer check for guest recognition. Uses the front camera: scans the first face it sees
     /// as Guest 1 (the same steps as the Scan button), then watches the "What viewers see" frames
     /// and logs how often that face is left clear and how close each face was. Nothing is saved;

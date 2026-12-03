@@ -22,6 +22,7 @@ Before going live:
   - Tick "This person agreed…", then add them as Guest 1, 2… with **no names**.
   - Following the product doc, faces and faceprints are kept **in memory only** (never saved) and **deleted when a live stream ends**. Long-press a guest to remove them.
   - While streaming from **Phone**, a recognized guest stays clear and every other face is blurred. With **Laptop webcam**, the laptop still blurs every face (it has no recognizer yet).
+  - **Mid-stream** (Phone source, Live or Private test): Scan stays on while streaming. The stream keeps going during the scan (a strip above it shows you're still live and has End stream), and the new guest stays **blurred until you tap Add guest**, then is shown within a moment. Long-press a guest to remove them; they're blurred again from the next frame. Not during Record only (nothing is blurred there) or a laptop stream.
 - **Live on Twitch | Private test | Record only** (Record only is Phone source only):
   - **Record only** is for collecting training data: no Twitch, no blur. It saves the **original** video plus a **session log**; see "Data collection" below.
   - **Live** is the default and goes out on your channel for anyone to watch. The app asks you to confirm first, and reminds you what the phone blurs.
@@ -62,6 +63,7 @@ When guests were scanned, every face found in a frame is also checked against th
 - The scanned guest scored **0.92–0.99** facing the camera (0.58 at worst while moving) and was left clear in every frame after the first.
 - A **different person** (a photo held to the camera) scored **0.03–0.38**: blurred in all ~960 frames, never shown.
 - Blur with recognition: **18 ms** per frame (p95 22–27 ms), no fail-closed frames.
+- **Added mid-stream** (`-glassguard-midstream-scan`, private Twitch test): blurred in all 156 frames before the scan; the stream stayed at 28–29 fps with 0 skipped frames during the scan; afterwards shown in 57 of the first 58 frames.
 
 OpenCV suggests 0.363 for SFace; GlassGuard uses 0.50 because showing a stranger is worse than blurring a guest. Tested with one guest and one stranger so far: more people, lighting and angles still need testing.
 
@@ -176,5 +178,6 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-front-check` | With someone facing the front camera: tries every front-camera mode and logs which rotation makes the face upright (frames checked in memory, nothing saved) |
 | `-glassguard-start-front` | Start on the front camera (to check its frames come out 1280×720) |
 | `-glassguard-scan-check` | Opens and closes the guest scan, and logs whether the camera view stays connected |
+| `-glassguard-midstream-scan` | A **Private** Twitch test on the front camera. After 6 s it scans whoever faces the camera as a guest while streaming, logs for 20 s whether the stream kept going and the guest was shown, then stops |
 | `-glassguard-faceid-check [s]` | Front camera: scans the first face it sees as Guest 1, then for s seconds (default 40) logs every 2 s how many faces were shown vs. blurred and their similarity to the guest. Show it someone else to test a stranger. Nothing is saved; the guest is deleted at the end |
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |
