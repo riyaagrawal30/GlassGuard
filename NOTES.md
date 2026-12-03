@@ -60,7 +60,7 @@ I also found the browser was showing old copies of the dashboard files after upd
 - **Blurring on the phone:** Phone mode blurs faces and text with Apple's built-in detectors (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. On my iPhone it took 7–11 ms per frame at 30 fps. It's a stand-in until our own models are converted to Core ML. Screens and location are laptop only.
 - **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - **Stream delay:** the phone now adds about 16 ms from camera to network (measured in a private Twitch test).
-  - **How:** Apple's low-latency encoder mode, TCP "no delay", a send queue capped at ~0.5 s (it was ~2.4 s), and a bitrate that drops on a slow network instead of letting a delay build.
+  - **How:** a keyframe every second (Twitch cuts its low-latency stream at keyframes), Apple's low-latency encoder mode, TCP "no delay", a send queue capped at ~0.5 s (it was ~2.4 s), and a bitrate that drops on a slow network instead of letting a delay build.
   - **The rest is Twitch:** about 2–3 s with the channel's Latency mode set to "Low latency" (5–10 s on Normal). The app can't change that part.
 - I first tried a streaming library (HaishinKit), but it pulled in about 400 MB of packages, so I wrote only the part we need.
 
