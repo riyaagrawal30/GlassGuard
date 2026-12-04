@@ -93,7 +93,7 @@ My part answers one question: **when the streamer is talking to someone, which f
 
 **Where the data came from.** Filming and hand-labeling enough of our own footage before the deadline wasn't realistic, so I used a public dataset: AVA-ActiveSpeaker (Google, CC BY 4.0). I only downloaded the annotation files, no video. They already have every face box, a track ID that follows each person across frames, and whether that person is speaking. That's about 38,000 face tracks from 153 movie clips. AVA has no idea what a "guest" is, so I used the closest thing it has: **a track that speaks at least once counts as a guest.** It's a stand-in, and these are movie scenes, not IRL streams. I'd rather say that up front than have a judge find it.
 
-To see whether it holds up on real street footage, I also collected 4 short Pexels clips: a couple in a market, a man talking to the camera on a busy street, four friends outside a museum, and two people talking on a street. I found the faces offline with OpenCV's YuNet detector and a simple tracker, then labeled every track by hand. Faces printed on billboards got their own `not_person` label and don't count. All data lives in `data/`, outside git; the description of PR #10 has the download commands.
+To see whether it holds up on real street footage, I also collected 4 short Pexels clips: a couple in a market, a man talking to the camera on a busy street, four friends outside a museum, and two people talking on a street. I found the faces offline with OpenCV's YuNet detector and a simple tracker (`eval/track_faces.py`), then labeled every track by hand from the contact sheets it draws. Faces printed on billboards got their own `not_person` label and don't count. All data lives in `data/`, outside git; the description of PR #10 has the download commands.
 
 **Splitting (`eval/make_splits.py`).** AVA has about 25 rows per second for every face, and frame 100 looks almost exactly like frame 101. If you split by frame, the model has basically seen the test during training: great scores that mean nothing. So I split by **whole video**:
 - 100 videos to train on;
@@ -126,6 +126,7 @@ At 0.55 we leak about a third as many bystanders as the baseline, and we pay for
 
 **Running it.**
 ```bash
+python -m eval.track_faces data/test_clips/raw/*.mp4   # only for new clips; it won't overwrite labeled ones
 python -m eval.make_splits
 python -m training.participants.train
 python -m eval.run_eval --split val
