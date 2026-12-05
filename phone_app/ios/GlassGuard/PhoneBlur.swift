@@ -47,7 +47,8 @@ final class PhoneBlurPipeline {
     /// Extra margin around boxes: Vision's face box covers only the inner face (not hair, ears, chin).
     let faceMargin: CGFloat = 0.30, textMargin: CGFloat = 0.15
 
-    private var held: [(box: CGRect, until: CFTimeInterval)] = []
+    private typealias Region = (box: CGRect, isFace: Bool)
+    private var held: [(region: Region, until: CFTimeInterval)] = []
     /// Scanned guests' faceprints (set from the app; read on the camera queue, so behind `lock`).
     private var guests: [GuestPrint] = []
     /// Faces that matched a guest in the previous frame: a face is shown only if it matches again.
@@ -91,7 +92,7 @@ final class PhoneBlurPipeline {
         let start = CACurrentMediaTime()
         let image = CIImage(cvPixelBuffer: pixels)
         let extent = image.extent
-        var found: [CGRect] = []
+        var found: [Region] = []
         var status = "ok"
 
         lock.lock(); let guests = self.guests; lock.unlock()
@@ -134,7 +135,7 @@ final class PhoneBlurPipeline {
                     textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
                     stage("plates + rules", since: t)
                 }
-                found = faceBoxes + textBoxes
+                found = faceBoxes.map { ($0, true) } + textBoxes.map { ($0, false) }
                 lock.lock()
                 if !faceBoxes.isEmpty || !guestBoxes.isEmpty { framesWithFaces += 1 }
                 if !textBoxes.isEmpty { framesWithText += 1 }
@@ -154,14 +155,14 @@ final class PhoneBlurPipeline {
         held.removeAll { $0.until < now }
         // A new detection replaces the held box it overlaps (same face or sign seen again), so each
         // thing is held once instead of piling up a copy per frame.
-        for box in found {
-            held.removeAll { Self.overlap($0.box, box) > 0.3 }
-            held.append((box: box, until: now + holdSeconds))
+        for region in found {
+            held.removeAll { $0.region.isFace == region.isFace && Self.overlap($0.region.box, region.box) > 0.3 }
+            held.append((region: region, until: now + holdSeconds))
         }
         // A face recognized as a guest again lets go of its own held box (from a frame where it
         // wasn't recognized yet), so a guest is shown right away instead of half a second later.
-        for box in guestBoxes { held.removeAll { Self.overlap($0.box, box) > 0.5 } }
-        let boxes = held.map(\.box)
+        for box in guestBoxes { held.removeAll { $0.region.isFace && Self.overlap($0.region.box, box) > 0.5 } }
+        let boxes = held.map(\.region)
 
         let blurStart = CACurrentMediaTime()
         let safe = status == "ok" ? blurBoxes(image, boxes) : blurAll(image)
@@ -213,7 +214,7 @@ final class PhoneBlurPipeline {
                                box: VNImageRectForNormalizedRect($0.boundingBox, Int(extent.width), Int(extent.height)))
         }
         var kinds = SensitiveText.classify(lines: read)
-        let stillHeld = held.filter { $0.until >= now }.map(\.box)
+        let stillHeld = held.filter { $0.until >= now }.map { $0.region.box }
         var boxes: [CGRect] = []
         for i in read.indices {
             let padded = pad(read[i].box, textMargin)
@@ -328,9 +329,9 @@ final class PhoneBlurPipeline {
 
     // MARK: - Blurring (mosaic + soft blur, like pipeline/blur.py)
 
-    private func blurBoxes(_ image: CIImage, _ boxes: [CGRect]) -> CIImage {
+    private func blurBoxes(_ image: CIImage, _ boxes: [Region]) -> CIImage {
         var out = image
-        for box in boxes {
+        for (box, isFace) in boxes {
             let padded = box.intersection(image.extent)   // margins were added when detected
             guard !padded.isEmpty else { continue }
             let tile = max(8, min(padded.width, padded.height) / 6)   // ~6 tiles across the short side
@@ -339,7 +340,30 @@ final class PhoneBlurPipeline {
                                                             kCIInputCenterKey: CIVector(x: padded.midX, y: padded.midY)])
                 .applyingGaussianBlur(sigma: Double(tile) / 3)
                 .cropped(to: padded)
-            out = mosaic.composited(over: out)
+            if isFace {
+                // The solid core covers the corners of Vision's original face box.
+                // Feather only the extra margin and keep the ellipse centered at frame edges.
+                guard let gradient = CIFilter(name: "CIRadialGradient", parameters: [
+                    kCIInputCenterKey: CIVector(x: 0, y: 0),
+                    "inputRadius0": 0.90,
+                    "inputRadius1": 1.0,
+                    "inputColor0": CIColor(red: 1, green: 1, blue: 1),
+                    "inputColor1": CIColor(red: 0, green: 0, blue: 0),
+                ])?.outputImage else {
+                    out = mosaic.composited(over: out)
+                    continue
+                }
+                let mask = gradient.transformed(by: CGAffineTransform(a: box.width / 2, b: 0, c: 0,
+                                                   d: box.height / 2, tx: box.midX, ty: box.midY))
+                .cropped(to: padded)
+                let blended = mosaic.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: out.cropped(to: padded),
+                    kCIInputMaskImageKey: mask,
+                ]).cropped(to: padded)
+                out = blended.composited(over: out)
+            } else {
+                out = mosaic.composited(over: out)
+            }
         }
         return out
     }
