@@ -1,0 +1,95 @@
+// Finding plates, street signs and building names with our own trained models. Owner: Aryan.
+//
+// In plain words: two small models we trained (phone_app/ios/tools/sign_model/, see the README):
+//   1. SignDetector (border detection) looks at the whole frame and draws a box around every
+//      license plate, street-name sign and building-name sign, with which of the three it is.
+//   2. SignChecker (image classification) then looks at each box close up and says plate,
+//      street sign, building sign, or OTHER (a stop sign, poster, shirt, screen...).
+// A box is blurred unless the checker is sure (>= 0.60) it's OTHER: when in doubt, blur.
+// No text is read, so nothing else (shirts, menus, prices) is ever blurred by the Text button.
+//
+// Without the model files (they stay out of git; train.py builds them) `available` is false and
+// the blur falls back to reading text (SensitiveText.swift).
+
+import CoreImage
+import CoreML
+import Vision
+
+final class SignFinder {
+    static let shared = SignFinder()
+
+    /// The detector's lowest score to count a box (low on purpose: missing a sign is worse).
+    static let minScore: Float = 0.25
+    /// The checker must be at least this sure a box is "other" to leave it clear.
+    static let otherVeto: Float = 0.60
+    /// At most this many boxes are checked per frame (biggest first); the rest are blurred unchecked.
+    static let maxChecked = 8
+
+    private let detector: VNCoreMLModel?
+    private let checker: VNCoreMLModel?
+    var available: Bool { detector != nil }
+
+    struct Found {
+        let box: CGRect        // pixels, origin bottom-left (Core Image coordinates)
+        let kind: String       // plate, street_sign, building_sign
+        let score: Float
+        var checkerSaid: String?
+        var blur: Bool
+    }
+
+    private init() {
+        func load(_ name: String) -> VNCoreMLModel? {
+            let config = MLModelConfiguration()
+            config.computeUnits = .all
+            return Bundle.main.url(forResource: name, withExtension: "mlmodelc")
+                .flatMap { try? MLModel(contentsOf: $0, configuration: config) }
+                .flatMap { try? VNCoreMLModel(for: $0) }
+        }
+        detector = load("SignDetector")
+        checker = load("SignChecker")
+        print("[GlassGuard] signs: " + (detector == nil
+            ? "trained sign model missing from this build (tools/sign_model/train.py): Text falls back to reading text"
+            : "trained sign detector loaded" + (checker == nil ? " (no checker: every box is blurred)" : " with its checker")))
+    }
+
+    /// The detector request, to run in the same Vision pass as the face finder.
+    func makeRequest() -> VNCoreMLRequest? {
+        guard let detector else { return nil }
+        let request = VNCoreMLRequest(model: detector)
+        request.imageCropAndScaleOption = .scaleFit   // same letterboxing as in training
+        return request
+    }
+
+    /// The signs in `request`'s results (after it ran on `image`), each checked close up.
+    func signs(from request: VNCoreMLRequest, image: CIImage) throws -> [Found] {
+        let extent = image.extent
+        let observations = (request.results as? [VNRecognizedObjectObservation] ?? [])
+            .filter { $0.confidence >= Self.minScore }
+            .sorted { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
+        var found: [Found] = []
+        for (n, o) in observations.enumerated() {
+            let box = VNImageRectForNormalizedRect(o.boundingBox, Int(extent.width), Int(extent.height))
+                .offsetBy(dx: extent.minX, dy: extent.minY)
+            var item = Found(box: box, kind: o.labels.first?.identifier ?? "sign", score: o.confidence,
+                             checkerSaid: nil, blur: true)
+            if let checker, n < Self.maxChecked {
+                let said = try check(box, in: image, with: checker)
+                item.checkerSaid = "\(said.label) \(String(format: "%.2f", said.score))"
+                if said.label == "other" && said.score >= Self.otherVeto { item.blur = false }
+            }
+            found.append(item)
+        }
+        return found
+    }
+
+    /// The checker's answer for one box (cut out with a 15% margin, like in training).
+    private func check(_ box: CGRect, in image: CIImage, with checker: VNCoreMLModel) throws -> (label: String, score: Float) {
+        let crop = box.insetBy(dx: -box.width * 0.15, dy: -box.height * 0.15).intersection(image.extent)
+        guard !crop.isNull, crop.width >= 4, crop.height >= 4 else { return ("too small", 0) }
+        let request = VNCoreMLRequest(model: checker)
+        request.imageCropAndScaleOption = .centerCrop   // same as the checker's testing in train.py
+        try VNImageRequestHandler(ciImage: image.cropped(to: crop), orientation: .up).perform([request])
+        guard let top = (request.results as? [VNClassificationObservation])?.first else { return ("none", 0) }
+        return (top.identifier, top.confidence)
+    }
+}

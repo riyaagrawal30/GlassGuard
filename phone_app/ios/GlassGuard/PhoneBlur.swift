@@ -3,8 +3,9 @@
 // In plain words: for every camera frame,
 //   1. find what to hide with Apple's built-in detectors (Vision, part of iOS):
 //        People -> faces (except recognized guests)
-//        Text   -> every line of text is READ, and only license plates, street signs and
-//                  building names are kept (SensitiveText.swift); other text stays clear
+//        Text   -> our trained models find license plates, street signs and building names
+//                  (SignFinder.swift); no other text is blurred. Without the model files it
+//                  falls back to reading every line and keeping only those (SensitiveText.swift)
 //   2. blur those boxes (mosaic + soft blur, like pipeline/blur.py), and KEEP blurring each one
 //      for half a second after it was last seen, so a frame where the detector misses (a turn
 //      of the head, motion blur) doesn't flash the face or sign unblurred,
@@ -107,14 +108,16 @@ final class PhoneBlurPipeline {
         text.recognitionLevel = .fast
         text.usesLanguageCorrection = false
         text.minimumTextHeight = 0.012   // small, far-away plates and signs too
+        // With the trained sign model, it runs instead of the text reader.
+        let signs = hideText ? SignFinder.shared.makeRequest() : nil
         var guestBoxes: [CGRect] = []
         var requests: [VNRequest] = []
         if hideFaces { requests.append(faces) }
-        if hideText { requests.append(text) }
+        if hideText { requests.append(signs ?? text) }
         if !requests.isEmpty {
             do {
                 try VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform(requests)
-                stage("read + faces", since: start)
+                stage(signs != nil ? "signs + faces" : "read + faces", since: start)
                 // Vision's boxes are 0-1, origin bottom-left, which matches Core Image's coordinates.
                 func rects(_ obs: [VNDetectedObjectObservation], margin: CGFloat) -> [CGRect] {
                     obs.map {
@@ -132,8 +135,13 @@ final class PhoneBlurPipeline {
                 var textBoxes: [CGRect] = []
                 if hideText {
                     let t = CACurrentMediaTime()
-                    textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
-                    stage("plates + rules", since: t)
+                    if let signs {
+                        textBoxes = try signBoxes(signs, image: image)
+                        stage("sign checker", since: t)
+                    } else {
+                        textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
+                        stage("plates + rules", since: t)
+                    }
                 }
                 found = faceBoxes.map { ($0, true) } + textBoxes.map { ($0, false) }
                 lock.lock()
@@ -175,6 +183,21 @@ final class PhoneBlurPipeline {
     }
 
     // MARK: - Text: plates, street signs, building names
+
+    /// The trained models' boxes to blur (with margin): every sign the detector found, unless the
+    /// checker is sure it's something else (SignFinder.swift).
+    private func signBoxes(_ request: VNCoreMLRequest, image: CIImage) throws -> [CGRect] {
+        let found = try SignFinder.shared.signs(from: request, image: image)
+        if logText {
+            let kinds: [String: TextKind] = ["plate": .plate, "street_sign": .streetSign, "building_sign": .buildingName]
+            let lines = found.map { f -> (String, TextKind) in
+                ("[\(f.kind) \(String(format: "%.2f", f.score)), checker: \(f.checkerSaid ?? "not run")]",
+                 f.blur ? (kinds[f.kind] ?? .plate) : .other)
+            }
+            lock.lock(); lastLines = lines; lastPlates = found.filter { $0.kind == "plate" }.count; lock.unlock()
+        }
+        return found.filter(\.blur).map { $0.box.insetBy(dx: -$0.box.width * textMargin, dy: -$0.box.height * textMargin) }
+    }
 
     struct DetectorFailed: Error {}
     /// The careful reader starts at most this often, and its boxes last `carefulHold`, so there's
