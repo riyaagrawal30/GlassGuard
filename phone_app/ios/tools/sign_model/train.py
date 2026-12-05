@@ -12,6 +12,9 @@ phone_app/ios/GlassGuard/SignDetector.mlpackage and SignChecker.mlpackage (kept 
 
     .venv-signs/bin/python phone_app/ios/tools/sign_model/train.py [--epochs 30]
     .venv-signs/bin/python phone_app/ios/tools/sign_model/train.py --resume   # after stopping it
+    # round 2 (after make_street_signs.py): carry on from round 1's finder, keep both for comparing
+    .venv-signs/bin/python phone_app/ios/tools/sign_model/train.py --tag=-v2 --epochs 20 \
+        --start data/signs/runs/detector/weights/best.pt
 """
 
 import argparse
@@ -32,19 +35,22 @@ def main():
     parser.add_argument("--checker-epochs", type=int, default=25)
     parser.add_argument("--skip-detector", action="store_true")
     parser.add_argument("--resume", action="store_true", help="carry on a stopped detector run")
+    parser.add_argument("--start", default="yolov8n.pt", help="the finder to start from (default: pretrained)")
+    parser.add_argument("--tag", default="", help="added to the run folders, e.g. -v2 -> runs/detector-v2")
     args = parser.parse_args()
+    det, chk = f"detector{args.tag}", f"checker{args.tag}"
 
     if args.resume:
         # Carry on a stopped run from its last saved round (Ultralytics saves one every round).
-        YOLO(str(RUNS / "detector" / "weights" / "last.pt")).train(resume=True)
+        YOLO(str(RUNS / det / "weights" / "last.pt")).train(resume=True)
     elif not args.skip_detector:
-        detector = YOLO("yolov8n.pt")
+        detector = YOLO(args.start)
         detector.train(data=str(SIGNS / "yolo" / "data.yaml"), imgsz=640, epochs=args.epochs, batch=16,
-                       device="mps", patience=15, project=str(RUNS), name="detector", exist_ok=True,
+                       device="mps", patience=15, project=str(RUNS), name=det, exist_ok=True,
                        plots=True, verbose=False)
-    best_detector = YOLO(str(RUNS / "detector" / "weights" / "best.pt"))
+    best_detector = YOLO(str(RUNS / det / "weights" / "best.pt"))
     metrics = best_detector.val(data=str(SIGNS / "yolo" / "data.yaml"), imgsz=640, device="mps",
-                                project=str(RUNS), name="detector-test", exist_ok=True)
+                                project=str(RUNS), name=f"{det}-test", exist_ok=True)
     print("\nDETECTOR on the test photos (P = of the boxes it drew, how many were right;"
           " R = of the real signs, how many it found):")
     for i, name in best_detector.names.items():
@@ -53,10 +59,10 @@ def main():
 
     checker = YOLO("yolov8n-cls.pt")
     checker.train(data=str(SIGNS / "crops"), imgsz=128, epochs=args.checker_epochs, batch=64, device="mps",
-                  patience=8, project=str(RUNS), name="checker", exist_ok=True, verbose=False)
-    best_checker = YOLO(str(RUNS / "checker" / "weights" / "best.pt"))
+                  patience=8, project=str(RUNS), name=chk, exist_ok=True, verbose=False)
+    best_checker = YOLO(str(RUNS / chk / "weights" / "best.pt"))
     result = best_checker.val(data=str(SIGNS / "crops"), imgsz=128, device="mps",
-                              project=str(RUNS), name="checker-test", exist_ok=True)
+                              project=str(RUNS), name=f"{chk}-test", exist_ok=True)
     print(f"\nCHECKER on the test boxes: {result.top1:.1%} right")
     matrix = result.confusion_matrix.matrix   # rows = what it said, columns = the truth
     names = best_checker.names

@@ -69,7 +69,20 @@ def candidates(item, owl):
     return kept
 
 
-def verdict(kind, score, answer):
+def sign_colour(image, box):
+    """How much of a box is street-sign green or blue (0-1): those are the colours of US and most
+    European street-name signs, and rarely of a shop sign."""
+    w, h = image.size
+    x1, y1, x2, y2 = box
+    crop = image.crop((x1 * w, y1 * h, max(x1 * w + 1, x2 * w), max(y1 * h + 1, y2 * h))).convert("HSV")
+    crop.thumbnail((48, 48))
+    pixels = list(crop.getdata())
+    # Pillow's hue runs 0-255: green-to-teal is about 70-130, road-sign blue about 140-170.
+    hits = sum(1 for hue, sat, val in pixels if (70 <= hue <= 130 or 140 <= hue <= 170) and sat > 90 and val > 40)
+    return hits / max(1, len(pixels))
+
+
+def verdict(kind, score, answer, colour=0.0):
     """What a street/building candidate really is, from what the text reader read in it.
     Returns street_sign, building_sign, other, or None: unclear, so it's greyed out of the
     training photo (neither taught as a sign nor as background)."""
@@ -83,9 +96,10 @@ def verdict(kind, score, answer):
     if words and rules / words >= 0.3:
         return "other"                             # parking / turn / speed rules: generic, leave clear
     if kind == "street_sign":
-        # A short name with no rule words ("WOODWARD", "Kitsilano Beach"); anything else is unclear
+        # A short name with no rule words ("WOODWARD", "GREENWICH") on a green or blue sign. Without
+        # the colour it's as likely a shop sign ("BODY SHOP"), so it's unclear; so is anything else
         # (pictograms like a crossing or no-U-turn sign have no words).
-        return "street_sign" if rules == 0 and 1 <= words <= 4 else None
+        return "street_sign" if rules == 0 and 1 <= words <= 4 and colour >= 0.3 else None
     # Building candidates: no letters means OWLv2 boxed the building itself, a tree, a window.
     if words == 0:
         return "other"
@@ -149,10 +163,13 @@ def main():
         if not owl_file.exists():
             continue
         boxes, unclear = [], []
+        src = SIGNS / "images" / f"{item['id']}.jpg"
+        photo = Image.open(src).convert("RGB")
         for n, k in enumerate(candidates(item, json.loads(owl_file.read_text()))):
             kind = k["kind"]
             if kind in ("street_sign", "building_sign"):
-                kind = verdict(kind, k["score"], answers.get(f"{item['id']}:{n}"))
+                colour = sign_colour(photo, k["box"]) if kind == "street_sign" else 0.0
+                kind = verdict(kind, k["score"], answers.get(f"{item['id']}:{n}"), colour)
                 moved[(k["kind"], kind)] = moved.get((k["kind"], kind), 0) + 1
             if kind:
                 boxes.append((kind, k["box"]))
@@ -163,7 +180,6 @@ def main():
                   if not any(iou(p, b) > 0.3 for _, b in boxes)]
 
         split = split_of(item["id"])
-        src = SIGNS / "images" / f"{item['id']}.jpg"
         if unclear:   # grey out unclear signs so the detector isn't taught they're background
             masked = Image.open(src).convert("RGB")
             mw, mh = masked.size

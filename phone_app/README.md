@@ -87,23 +87,32 @@ Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without th
 **How it was trained** (`ios/tools/sign_model/`, commands at the top of each file):
 1. `build_dataset.py`: 6,000 street photos from Open Images V7 (CC BY), 1,200 of them with plates.
 2. `auto_label.py`: OWLv2, a pretrained open-vocabulary detector (Apache-2.0), boxes sign-like things.
-3. `make_training_sets.py` + `read_signs.swift`: Apple's text reader reads each box once (only for labelling, never on the phone) to sort it: street name, building name, plate, or other (parking and traffic-rule signs). Unclear boxes are greyed out so they don't teach anything wrong. 85% train / 15% test.
-4. `train.py`: fine-tunes both models on the Mac's GPU (30 rounds for the finder) and converts them to Core ML.
-5. `home_test.py`: runs both on the team's 12 slide photos, which were never used in training.
+3. `make_training_sets.py` + `read_signs.swift`: Apple's text reader reads each box once (only for labelling, never on the phone) to sort it: street name, building name, plate, or other (parking and traffic-rule signs). A short name counts as a street sign only on a green or blue sign; otherwise it may be a shop. Unclear boxes are greyed out so they don't teach anything wrong. 85% train / 15% test.
+4. `make_street_signs.py`: the real photos have only ~100 street-name signs, so this draws ~3,300 made-up ones (road-sign fonts, green/blue/brown, angles, light, blur, poles, pairs at a corner) into 2,500 training photos. It also adds ~1,200 look-alikes that must stay clear: ONE WAY, STOP, SPEED LIMIT, NO PARKING, DO NOT ENTER, YIELD. The test photos stay 100% real.
+5. `train.py`: fine-tunes both models on the Mac's GPU and converts them to Core ML. Round 1 took 30 rounds on the real photos; round 2 took 20 more with the made-up signs (`--tag=-v2 --start …`).
+6. `home_test.py`: runs both on the team's 12 slide photos, which were never used in training.
 
-**Results (Dec 5):**
-- **Test photos (15%, never trained on):**
+**Results (Dec 5, the round-2 models on the phone):**
+- **Test photos (15%, real, never trained on), counted like the phone does (found and not vetoed):**
 
-  | | Of its boxes, right | Of the real ones, found |
+  | | Round 1 | Round 2 |
   |---|---|---|
-  | Plates | 84% | 76% |
-  | Street signs | 28% | 27% |
-  | Building names | 19% | 14% |
+  | Plates blurred | 75% of 280 | 72% |
+  | Street signs blurred | 38% of 24 | 42% |
+  | Building names blurred | 11% of 64 | 14% |
 
-  The checker gets 92% of test boxes right, but most of those are "other". By kind: plates 90%, street signs 48%, building names 46%.
-- **Slides:** found Broadway, Humboldt County Library, and Thatcher and Ransom. Missed McKeldin Library, the CIDL and John French library names, Walnut St, and President St / Utica Ave. It wrongly blurred an "Hours" sign and a ONE WAY sign. Our model missed both close-up sample plates; the pretrained plate model catches drawn plates in the self-test.
-- **iPhone 18 Pro self-test:** 6–8 ms per frame with Text on (the reader-based filter took about 20 ms). The drawn plate was blurred at both sizes.
-- **Weak spot:** street signs and building names. The finder only saw ~230 street signs and ~380 building names, and the automatic labels are rough. The fix is more and cleaner examples, such as hand-checked boxes from our own Record-only clips.
+  The pretrained plate model adds to the plate number on the phone.
+- **Slides, street signs:**
+  - Round 1 got 3 of 6 (Broadway, Thatcher, Ransom) and boxed a ONE WAY sign instead of Walnut St.
+  - Round 2 gets 5 of 6 (adding Walnut St and President St). It misses Utica Ave, which is small and seen side-on.
+  - All three ONE WAY signs now stay clear.
+- **Slides, other:**
+  - Found Humboldt County Library.
+  - Missed McKeldin, CIDL and the John French library name.
+  - Still wrongly blurs an "Hours" sign.
+  - Our model misses close-up plates; the pretrained plate model is there for those.
+- **iPhone 18 Pro self-test:** 5–7 ms per frame with Text on (the reader-based filter took about 20 ms). The drawn plate was blurred at both sizes.
+- **Weak spot:** building names (14%). The same trick, made-up building signs, is harder because they vary much more. Hand-checked boxes from our own Record-only clips would help most. Only 24 real street signs are in the test set, so those numbers move a lot with each sign.
 
 **Model files** (`SignDetector.mlpackage` 6 MB, `SignChecker.mlpackage` 3 MB, `PlatesYOLO.mlpackage` 6 MB) stay out of git. `train.py` makes the first two and `make_plate_model.py` the third. Ultralytics YOLOv8 is AGPL-3.0: fine for a class project, worth checking before any other use.
 

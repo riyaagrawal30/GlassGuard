@@ -9,11 +9,12 @@ on each photo the same way the phone does, and draws the result:
     red box   = found, but the checker is sure it's something else, so left clear
 into data/signs/home_test/results/, with one overview sheet, to compare with expected.json.
 
-    .venv-signs/bin/python phone_app/ios/tools/sign_model/home_test.py
+    .venv-signs/bin/python phone_app/ios/tools/sign_model/home_test.py [-v2]   # which round's models
 """
 
 import json
 import pathlib
+import sys
 
 from PIL import Image, ImageDraw, ImageFont
 from ultralytics import YOLO
@@ -25,10 +26,11 @@ MIN_SCORE, OTHER_VETO = 0.25, 0.60   # the same cut-offs as the phone (SignFinde
 
 
 def main():
-    detector = YOLO(str(SIGNS / "runs" / "detector" / "weights" / "best.pt"))
-    checker = YOLO(str(SIGNS / "runs" / "checker" / "weights" / "best.pt"))
+    tag = sys.argv[1] if len(sys.argv) > 1 else ""
+    detector = YOLO(str(SIGNS / "runs" / f"detector{tag}" / "weights" / "best.pt"))
+    checker = YOLO(str(SIGNS / "runs" / f"checker{tag}" / "weights" / "best.pt"))
     expected = json.loads((HOME / "expected.json").read_text())
-    out = HOME / "results"
+    out = HOME / f"results{tag}"
     out.mkdir(exist_ok=True)
     font = ImageFont.load_default(size=18)
     tiles = []

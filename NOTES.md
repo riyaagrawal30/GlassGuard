@@ -60,9 +60,13 @@ I also found the browser was showing old copies of the dashboard files after upd
 - **Blurring on the phone:** Phone mode blurs faces with Apple's built-in face finder (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. Screens and location are laptop only.
 - **Text filter (Phone mode):** only license plates, street signs and building names are blurred; nothing is read, so other text stays clear.
   - **How:** two small models I trained (YOLOv8 nano, fine-tuned): a **finder** (border detection) boxes plates, street-name signs and building-name signs, and a **checker** (image classification) looks at each box and can veto it as "other". The pretrained plate model runs alongside. Code: `SignFinder.swift`; training: `phone_app/ios/tools/sign_model/`.
-  - **Training data:** 6,000 Open Images street photos (CC BY), boxed automatically by OWLv2 (Apache-2.0) and sorted by reading each box once on the Mac. The team's 12 slide photos are kept out as a home test.
-  - **Tested:** plates are good (84% of boxes right, 76% of plates found). Street signs (27% found) and building names (14%) are weak. On the slides it got Broadway, Humboldt County Library and Thatcher/Ransom, and missed the rest. On the iPhone it takes 6–8 ms per frame (about 20 ms for the old reader).
-  - **Limits:** too few, too rough street and building examples. The old reader + rules filter (`SensitiveText.swift`) is still the fallback when the model files are missing.
+  - **Training data:** 6,000 Open Images street photos (CC BY), boxed automatically by OWLv2 (Apache-2.0) and sorted by reading each box once on the Mac, plus ~3,300 made-up street-name signs and ~1,200 look-alikes (ONE WAY, STOP…) drawn into the training photos (`make_street_signs.py`). The team's 12 slide photos are kept out as a home test.
+  - **Tested:**
+    - Plates: about 75% found, plus the pretrained plate model.
+    - Street signs: 42% of the real test signs blurred, and 5 of 6 on the slides (3 of 6 before the made-up signs). The ONE WAY signs now stay clear.
+    - Building names are still weak (14%).
+    - On the iPhone it takes 5–7 ms per frame (about 20 ms for the old reader).
+  - **Limits:** building names, and a small real street-sign test set (24). The old reader + rules filter (`SensitiveText.swift`) is still the fallback when the model files are missing.
 - **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - **Stream delay:** the phone now adds about 16 ms from camera to network (measured in a private Twitch test).
   - **How:** a keyframe every second (Twitch cuts its low-latency stream at keyframes), Apple's low-latency encoder mode, TCP "no delay", a send queue capped at ~0.5 s (it was ~2.4 s), and a bitrate that drops on a slow network instead of letting a delay build.
@@ -72,7 +76,7 @@ I also found the browser was showing old copies of the dashboard files after upd
 **How I tested it.** `python -m pipeline.test_pipeline` runs 10 tests. They check the gate with a crashing detector, garbage boxes, a slow detector, broken and missing frames, and a detector that tries to change the frame. They also check that the key never shows up. I also ran the server with the fake phone: about 15 fps, around 5 ms per frame, no fail-closed frames while sending, and a hold frame once it stopped.
 
 **Not done yet.**
-- Text filter: more and cleaner street-sign and building-name examples (hand-checked boxes from our Record-only clips), then retrain. Test outdoors with the real camera.
+- Text filter: building names (hand-checked boxes from our Record-only clips), then retrain. Test street signs outdoors with the real camera.
 - Tap-to-unblur needs track IDs from the faces detector.
 - Guest recognition on the laptop source (the laptop still blurs every face), and testing the phone's recognizer with more people, lighting and angles.
 - The glasses source in the iPhone app (Meta Wearables Device Access Toolkit).
