@@ -80,6 +80,8 @@ final class PhoneBlurPipeline {
     }
     private var loggedError = false
     private var heldFrameSize = CGSize.zero
+    private var faceTileIndex = 0
+    private var wasRecognizingGuests = false
     private var framesWithFaces = 0, framesWithText = 0
 
     private let context = CIContext(options: [.cacheIntermediates: false])
@@ -100,6 +102,12 @@ final class PhoneBlurPipeline {
         lock.lock(); let guests = self.guests; lock.unlock()
         let recognizer = FaceRecognizer.shared
         let recognize = hideFaces && !guests.isEmpty && recognizer.available
+        if recognize != wasRecognizingGuests {
+            // Clear boxes from the previous detector mode before applying guest exemptions.
+            held.removeAll { $0.region.isFace }
+            lastMatches = []
+            wasRecognizingGuests = recognize
+        }
         // With guests, also find the eyes, nose and mouth (needed to recognize a face).
         let faceMarks = VNDetectFaceLandmarksRequest(), faceRects = VNDetectFaceRectanglesRequest()
         let faces: VNRequest = recognize ? faceMarks : faceRects
@@ -132,7 +140,7 @@ final class PhoneBlurPipeline {
                     guestBoxes = rects(shown, margin: faceMargin)   // same margin as held face boxes, to compare them
                     faceResults = rest
                 }
-                let faceBoxes = rects(faceResults, margin: faceMargin)
+                var faceBoxes = rects(faceResults, margin: faceMargin)
                 var textBoxes: [CGRect] = []
                 if hideText {
                     let t = CACurrentMediaTime()
@@ -143,6 +151,22 @@ final class PhoneBlurPipeline {
                         textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
                         stage("plates + rules", since: t)
                     }
+                }
+                if hideFaces {
+                    // Prefer the full-frame observations, which also carry guest identity.
+                    let tileStart = CACurrentMediaTime()
+                    for _ in 0..<2 {
+                        // Leave time for rendering and avoid a second crop on slow frames.
+                        guard (CACurrentMediaTime() - start) * 1000 < budgetMs / 2 else { break }
+                        let candidates = try detectFacesInNextTile(image)
+                        for candidate in candidates {
+                            if !faceBoxes.contains(where: { Self.overlap($0, candidate) > 0.5 }),
+                               !guestBoxes.contains(where: { matchesGuestBox($0, candidate) }) {
+                                faceBoxes.append(candidate)
+                            }
+                        }
+                    }
+                    stage("face tiles", since: tileStart)
                 }
                 found = faceBoxes.map { ($0, true) } + textBoxes.map { ($0, false) }
                 lock.lock()
@@ -166,11 +190,13 @@ final class PhoneBlurPipeline {
         // thing is held once instead of piling up a copy per frame.
         for region in found {
             held.removeAll { $0.region.isFace == region.isFace && Self.overlap($0.region.box, region.box) > 0.3 }
-            held.append((region: region, until: now + holdSeconds))
         }
-        // A face recognized as a guest again lets go of its own held box (from a frame where it
-        // wasn't recognized yet), so a guest is shown right away instead of half a second later.
-        for box in guestBoxes { held.removeAll { $0.region.isFace && Self.overlap($0.region.box, box) > 0.5 } }
+        // Clear older blur boxes for confirmed guests before adding this frame's
+        // detections, so a nearby face explicitly marked for blur keeps its box.
+        for box in guestBoxes {
+            held.removeAll { $0.region.isFace && matchesGuestBox(box, $0.region.box) }
+        }
+        held.append(contentsOf: found.map { (region: $0, until: now + holdSeconds) })
         let boxes = held.map(\.region)
 
         let blurStart = CACurrentMediaTime()
@@ -181,6 +207,33 @@ final class PhoneBlurPipeline {
         record(ms: ms, failed: status != "ok")
         return Output(buffer: buffer, image: safe, status: status, found: found.count, boxes: boxes.count,
                       guestsShown: status == "ok" ? guestBoxes.count : 0, ms: ms)
+    }
+
+    private func matchesGuestBox(_ guest: CGRect, _ candidate: CGRect) -> Bool {
+        // Compare the face itself, excluding the margin added for rendering.
+        // A small background face can sit inside a nearby guest's padded box.
+        let marginFraction = faceMargin / (1 + 2 * faceMargin)
+        let guestFace = guest.insetBy(dx: guest.width * marginFraction, dy: guest.height * marginFraction)
+        let candidateFace = candidate.insetBy(dx: candidate.width * marginFraction, dy: candidate.height * marginFraction)
+        return Self.overlap(guestFace, candidateFace) > 0.4
+    }
+
+    /// Rotate through six overlapping crops so small faces around the frame get a closer pass.
+    private func detectFacesInNextTile(_ image: CIImage) throws -> [CGRect] {
+        let extent = image.extent
+        let width = floor(extent.width * 0.45), height = floor(extent.height * 0.60)
+        let x = extent.minX + floor(CGFloat(faceTileIndex % 3) * (extent.width - width) / 2)
+        let y = faceTileIndex / 3 == 0 ? extent.minY : extent.maxY - height
+        faceTileIndex = (faceTileIndex + 1) % 6
+        let tile = CGRect(x: x, y: y, width: width, height: height)
+        let crop = image.cropped(to: tile).transformed(by: CGAffineTransform(translationX: -x, y: -y))
+        let request = VNDetectFaceRectanglesRequest()
+        try VNImageRequestHandler(ciImage: crop, orientation: .up).perform([request])
+        return (request.results ?? []).map { observation in
+            let box = VNImageRectForNormalizedRect(observation.boundingBox, Int(width), Int(height))
+                .offsetBy(dx: x, dy: y)
+            return box.insetBy(dx: -box.width * faceMargin, dy: -box.height * faceMargin)
+        }
     }
 
     // MARK: - Text: plates, street signs, building names
@@ -245,7 +298,7 @@ final class PhoneBlurPipeline {
                                box: VNImageRectForNormalizedRect($0.boundingBox, Int(extent.width), Int(extent.height)))
         }
         var kinds = SensitiveText.classify(lines: read)
-        let stillHeld = held.filter { $0.until >= now }.map { $0.region.box }
+        let stillHeld = held.filter { !$0.region.isFace && $0.until >= now }.map { $0.region.box }
         var boxes: [CGRect] = []
         for i in read.indices {
             let padded = pad(read[i].box, textMargin)
@@ -320,9 +373,11 @@ final class PhoneBlurPipeline {
             guard biggest.contains(face.uuid), let faceprint = FaceRecognizer.shared.faceprint(of: face, in: image),
                   let best = FaceRecognizer.bestMatch(faceprint, among: guests) else { blur.append(face); continue }
             let seenBefore = lastMatches.contains { $0.number == best.number && Self.overlap($0.box, face.boundingBox) > 0.3 }
-            let shown = best.score >= FaceRecognizer.threshold && seenBefore
+            let faceWidth = face.boundingBox.width * image.extent.width
+            let qualifies = best.score >= FaceRecognizer.matchThreshold(faceWidth: faceWidth)
+            let shown = qualifies && seenBefore
             if logMatches { lock.lock(); checked.append((best.score, shown)); lock.unlock() }
-            if best.score >= FaceRecognizer.threshold { matches.append((face.boundingBox, best.number)) }
+            if qualifies { matches.append((face.boundingBox, best.number)) }
             if shown { show.append(face) } else { blur.append(face) }
         }
         lastMatches = matches

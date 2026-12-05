@@ -252,12 +252,13 @@ struct GuestScanPanel: View {
         }
     }
 
-    /// Three pictures a moment apart -> the guest's faceprints (see GuestScan.capture).
+    /// Guide the guest through three views (see GuestScan.capture).
     private func scan() {
         scanning = true
-        message = "Hold still…"
         Task {
-            let result = await GuestScan.capture(camera: direct.camera)
+            let result = await GuestScan.capture(camera: direct.camera) { prompt in
+                message = prompt
+            }
             scanning = false
             switch result {
             case let .failure(problem): message = problem
@@ -277,17 +278,27 @@ enum GuestScan {
         case failure(String)
     }
 
-    /// Takes `pictures` camera pictures about a quarter second apart. Each must show exactly one
-    /// face; each face becomes a faceprint. The faceprints must agree with each other (same person,
-    /// held still), so a bad picture can't become a guest. Nothing is saved.
-    static func capture(camera: PhoneCameraSource, pictures: Int = 3) async -> Result {
+    /// Guided scans take a front view and two slight turns. The developer check can
+    /// still take a quick burst without prompts. Every picture must show the same face.
+    static func capture(camera: PhoneCameraSource, pictures: Int = 3,
+                        onPrompt: (@MainActor (String) -> Void)? = nil) async -> Result {
         guard FaceRecognizer.shared.available else {
             return .failure("This build has no face model (phone_app/ios/tools/make_face_model.py), so guests can't be recognized.")
         }
         var thumbnail: UIImage?
         var prints: [[Float]] = []
-        for n in 0..<pictures {
-            if n > 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
+        let prompts = [
+            "Face the camera and hold still.",
+            "Turn your head slightly left and hold still.",
+            "Turn your head slightly right and hold still.",
+        ]
+        for n in 0..<(onPrompt == nil ? pictures : prompts.count) {
+            if let onPrompt {
+                await onPrompt(prompts[n])
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            } else if n > 0 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
             guard let image = await withCheckedContinuation({ done in camera.snapshot { done.resume(returning: $0) } }) else {
                 return .failure("Couldn't get a picture. Try again.")
             }
@@ -318,7 +329,7 @@ enum GuestScan {
             for b in (a + 1)..<prints.count { lowest = min(lowest, FaceRecognizer.similarity(prints[a], prints[b])) }
         }
         print("[GlassGuard] guests: scan found 1 face in \(prints.count) pictures, lowest agreement \(String(format: "%.2f", lowest))")
-        guard lowest >= 0.5, let thumbnail else { return .failure("The pictures didn't agree. Hold still and scan again.") }
+        guard lowest >= 0.5, let thumbnail else { return .failure("The pictures didn't agree. Scan one guest at a time and make smaller turns.") }
         return .success(face: thumbnail, prints: prints)
     }
 }

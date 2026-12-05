@@ -35,7 +35,11 @@ final class FaceRecognizer {
     /// person's face 0.03-0.38 (about 960 frames, never shown). 0.50 leaves room on both sides.
     static let threshold: Float = 0.50
     /// Faces narrower than this (in the 1280 x 720 frame) are too small to recognize: blurred.
-    static let minFaceWidth: CGFloat = 48
+    static let minFaceWidth: CGFloat = 40
+    // Require a stronger match when the face has fewer pixels to compare.
+    static func matchThreshold(faceWidth: CGFloat) -> Float {
+        faceWidth < 48 ? 0.60 : threshold
+    }
 
     private let model: MLModel?
     private let lock = NSLock()   // one prediction at a time (camera queue + guest scan)
