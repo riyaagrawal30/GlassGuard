@@ -58,10 +58,15 @@ I also found the browser was showing old copies of the dashboard files after upd
   - **Mid-stream:** guests can also be scanned while streaming from the Phone. The stream keeps going, and the new guest stays blurred until they're added. On my phone the stream stayed at 29 fps with nothing skipped during the scan, and I was unblurred right after.
   - **Limits:** this is the phone's own recognizer, separate from the faces lead's tracker on the laptop. I've only tested one guest and one stranger so far.
 - **Blurring on the phone:** Phone mode blurs faces with Apple's built-in face finder (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. Screens and location are laptop only.
-- **Text filter (Phone mode):** only license plates, street signs and building names are blurred; other text stays clear.
-  - **How:** Apple's text reader reads every line. My rules (`SensitiveText.swift`) decide if it's a plate ("ABC 1234"), a street sign ("MAIN ST", "I-95") or a building name ("McKeldin Library"), and join words the reader split apart. A pretrained **YOLOv8 plate detector** (the laptop's model, converted to Core ML with `phone_app/ios/tools/make_plate_model.py`) also boxes plates by how they look. A slower, careful reader rereads the frame every 0.6 s. Anything read where something is already blurred stays blurred.
-  - **Tested:** the picture self-test is perfect (7 sensitive lines and a drawn plate blurred, 5 ordinary lines clear). Live, with plate photos on my laptop, most plates were blurred in nearly every frame.
-  - **Limits:** street signs and building names aren't tested with the real camera yet. The stream drops to about 20 fps with Text on (30 before). The plate model's licence needs checking (the page says MIT, the file says AGPL-3.0).
+- **Text filter (Phone mode):** only license plates, street signs and building names are blurred; nothing is read, so other text stays clear.
+  - **How:** two small models I trained (YOLOv8 nano, fine-tuned): a **finder** (border detection) boxes plates, street-name signs and building-name signs, and a **checker** (image classification) looks at each box and can veto it as "other". The pretrained plate model runs alongside. Code: `SignFinder.swift`; training: `phone_app/ios/tools/sign_model/`.
+  - **Training data:** 6,000 Open Images street photos (CC BY), boxed automatically by OWLv2 (Apache-2.0) and sorted by reading each box once on the Mac, plus ~3,300 made-up street-name signs and ~1,200 look-alikes (ONE WAY, STOP…) drawn into the training photos (`make_street_signs.py`). The team's 12 slide photos are kept out as a home test.
+  - **Tested:**
+    - Plates: about 75% found, plus the pretrained plate model.
+    - Street signs: 42% of the real test signs blurred, and 5 of 6 on the slides (3 of 6 before the made-up signs). The ONE WAY signs now stay clear.
+    - Building names are still weak (14%).
+    - On the iPhone it takes 5–7 ms per frame (about 20 ms for the old reader).
+  - **Limits:** building names, and a small real street-sign test set (24). The old reader + rules filter (`SensitiveText.swift`) is still the fallback when the model files are missing.
 - **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - **Stream delay:** the phone now adds about 16 ms from camera to network (measured in a private Twitch test).
   - **How:** a keyframe every second (Twitch cuts its low-latency stream at keyframes), Apple's low-latency encoder mode, TCP "no delay", a send queue capped at ~0.5 s (it was ~2.4 s), and a bitrate that drops on a slow network instead of letting a delay build.
@@ -71,7 +76,7 @@ I also found the browser was showing old copies of the dashboard files after upd
 **How I tested it.** `python -m pipeline.test_pipeline` runs 10 tests. They check the gate with a crashing detector, garbage boxes, a slow detector, broken and missing frames, and a detector that tries to change the frame. They also check that the key never shows up. I also ran the server with the fake phone: about 15 fps, around 5 ms per frame, no fail-closed frames while sending, and a hold frame once it stopped.
 
 **Not done yet.**
-- Text filter: get back to 30 fps (plate detector on the GPU, careful reader only where text was found). Test street signs, building names and real plates outdoors. Then train a classifier on labeled text boxes from Record-only clips instead of hand-written rules.
+- Text filter: building names (hand-checked boxes from our Record-only clips), then retrain. Test street signs outdoors with the real camera.
 - Tap-to-unblur needs track IDs from the faces detector.
 - Guest recognition on the laptop source (the laptop still blurs every face), and testing the phone's recognizer with more people, lighting and angles.
 - The glasses source in the iPhone app (Meta Wearables Device Access Toolkit).

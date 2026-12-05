@@ -75,27 +75,46 @@ This is a stand-in: the team's own detectors (`detectors/*.py`) run on the lapto
 
 ## Text filter (plates, street signs, building names)
 
-The Text button blurs only text that gives away where you are or whose car it is. Shirts, menus, prices, phone screens and "OPEN" signs stay clear. Each frame:
+The Text button blurs only license plates, street-name signs and building names. Shirts, menus, prices, phone screens and "OPEN" signs stay clear. Nothing is read: two small models we trained find these by how they look, plus a pretrained plate model. Each frame:
 
-1. **Read:** Apple's fast text reader (Vision, `.fast`) reads every line (~5–8 ms).
-2. **Judge each line** (`SensitiveText.swift`, hand-written rules):
-   - **plate:** 5–8 capital letters and digits mixed, like "ABC 1234" or "7XYZ123". It allows for the reader's usual slips ("&BC1234", "IbC1234") and finds a plate inside a longer line;
-   - **street sign:** a street word ("MAIN ST", "Baltimore Ave") or a route ("I-95", "US 1", "EXIT 27");
-   - **building name:** a building word ("McKeldin Library", "Van Munching Hall") or a local place from `localPlaces`.
-   Words the reader splits apart ("Lake" + "Ave") are joined back when they sit side by side.
-3. **Plate detector:** a pretrained YOLOv8 plate model (`PlateDetector.swift`, the same model as the laptop's `detectors/plates.py`) boxes every plate by how it looks, even one too small or blurry to read (~2–4 ms).
-4. **Careful reader:** every 0.6 s Apple's slower, more accurate reader rereads the frame on the CPU and adds what the fast reader garbled; its boxes last 1 s.
-5. **Stays blurred:** a line read in a spot that is already blurred stays blurred, so one misread frame doesn't uncover a sign. If the plate detector fails, the frame is fully blurred (fail closed).
+1. **Find (border detection):** `SignDetector` (YOLOv8 nano, fine-tuned by us) draws a box around every plate, street-name sign and building-name sign, and says which of the three it is.
+2. **Check (image classification):** `SignChecker` (YOLOv8 nano classifier, fine-tuned by us) looks at each box close up and says plate, street sign, building sign or **other**. A box is left clear only if the checker is at least 60% sure it's "other" (a stop sign, a poster, a shirt...). When in doubt, blur.
+3. **Plates, second opinion:** the pretrained YOLOv8 plate model (`PlateDetector.swift`, the same as the laptop's `detectors/plates.py`) also boxes every plate. It's better at plates than our model, especially close up.
+4. **Stays blurred:** each box is held for 0.5 s. If a model fails, the whole frame is blurred (fail closed).
 
-**Tested (Dec 3, iPhone 18 Pro):**
-- **Picture self-test:** all 7 sensitive lines plus a drawn plate were blurred and all 5 ordinary lines stayed clear, at 64 px and 30 px. The rules also pass 80 cases on the Mac, including misreads from the live runs.
-- **Live, plate photos on a laptop screen:** most plates were blurred in nearly every frame (9JR1205, RNK4919, SZT 144, ABC1234…).
-- **Not tested yet:** street signs and building names with the real camera, real plates outdoors, and false blurs in an everyday scene.
-- **Known issue:** with Text on, the phone stream runs at about **20 fps** (30 before). Apple's text reader and the plate detector share the Neural Engine, and the careful reader holds up one frame in ~18. Next fix: run the plate detector on the GPU alongside the reader, and reread only where text was found.
+Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without the sign model files, the app falls back to the older reader + rules filter (`SensitiveText.swift`).
 
-**The plate model** (`ios/GlassGuard/PlatesYOLO.mlpackage`, 6 MB) stays out of git. Build it with `ios/tools/make_plate_model.py`; the commands are at the top of that file. It comes from huggingface.co/ml-debi/yolov8-license-plate-detection. That page says MIT, but the file's own metadata says Ultralytics AGPL-3.0: fine for a class project, worth checking before any other use. Without the file the app still runs, and plates are then only caught by reading them.
+**How it was trained** (`ios/tools/sign_model/`, commands at the top of each file):
+1. `build_dataset.py`: 6,000 street photos from Open Images V7 (CC BY), 1,200 of them with plates.
+2. `auto_label.py`: OWLv2, a pretrained open-vocabulary detector (Apache-2.0), boxes sign-like things.
+3. `make_training_sets.py` + `read_signs.swift`: Apple's text reader reads each box once (only for labelling, never on the phone) to sort it: street name, building name, plate, or other (parking and traffic-rule signs). A short name counts as a street sign only on a green or blue sign; otherwise it may be a shop. Unclear boxes are greyed out so they don't teach anything wrong. 85% train / 15% test.
+4. `make_street_signs.py`: the real photos have only ~100 street-name signs, so this draws ~3,300 made-up ones (road-sign fonts, green/blue/brown, angles, light, blur, poles, pairs at a corner) into 2,500 training photos. It also adds ~1,200 look-alikes that must stay clear: ONE WAY, STOP, SPEED LIMIT, NO PARKING, DO NOT ENTER, YIELD. The test photos stay 100% real.
+5. `train.py`: fine-tunes both models on the Mac's GPU and converts them to Core ML. Round 1 took 30 rounds on the real photos; round 2 took 20 more with the made-up signs (`--tag=-v2 --start …`).
+6. `home_test.py`: runs both on the team's 12 slide photos, which were never used in training.
 
-**Next: training data.** The rules are a first version. Label the text boxes in Record-only clips as plate / street sign / building name / other, then train a small classifier on the words plus each box's size and place. The rules give it a baseline to beat.
+**Results (Dec 5, the round-2 models on the phone):**
+- **Test photos (15%, real, never trained on), counted like the phone does (found and not vetoed):**
+
+  | | Round 1 | Round 2 |
+  |---|---|---|
+  | Plates blurred | 75% of 280 | 72% |
+  | Street signs blurred | 38% of 24 | 42% |
+  | Building names blurred | 11% of 64 | 14% |
+
+  The pretrained plate model adds to the plate number on the phone.
+- **Slides, street signs:**
+  - Round 1 got 3 of 6 (Broadway, Thatcher, Ransom) and boxed a ONE WAY sign instead of Walnut St.
+  - Round 2 gets 5 of 6 (adding Walnut St and President St). It misses Utica Ave, which is small and seen side-on.
+  - All three ONE WAY signs now stay clear.
+- **Slides, other:**
+  - Found Humboldt County Library.
+  - Missed McKeldin, CIDL and the John French library name.
+  - Still wrongly blurs an "Hours" sign.
+  - Our model misses close-up plates; the pretrained plate model is there for those.
+- **iPhone 18 Pro self-test:** 5–7 ms per frame with Text on (the reader-based filter took about 20 ms). The drawn plate was blurred at both sizes.
+- **Weak spot:** building names (14%). The same trick, made-up building signs, is harder because they vary much more. Hand-checked boxes from our own Record-only clips would help most. Only 24 real street signs are in the test set, so those numbers move a lot with each sign.
+
+**Model files** (`SignDetector.mlpackage` 6 MB, `SignChecker.mlpackage` 3 MB, `PlatesYOLO.mlpackage` 6 MB) stay out of git. `train.py` makes the first two and `make_plate_model.py` the third. Ultralytics YOLOv8 is AGPL-3.0: fine for a class project, worth checking before any other use.
 
 ## Guest recognition (who is NOT blurred)
 
@@ -170,6 +189,8 @@ With **Save a copy** on:
 | `SensitiveText.swift` | Decides which lines of text to blur: plates, street signs and building names; everything else stays clear. |
 | `PlateDetector.swift` | Finds license plates by how they look with a YOLOv8 model (Core ML). |
 | `PlatesYOLO.mlpackage` (not in git) | The plate model, made by `ios/tools/make_plate_model.py`. |
+| `SignFinder.swift` | The Text filter's trained models: the sign finder (boxes) and the checker (close-up look at each box). |
+| `SignDetector.mlpackage`, `SignChecker.mlpackage` (not in git) | Our trained sign models, made by `ios/tools/sign_model/train.py`. |
 | `DataSessions.swift` | Record only: session folders, `session.json`, the session log form, .zip export. |
 | `HideAndGuests.swift` | The two Hide buttons (People, Text) and the guest face scan (3 pictures → faceprints), with guests kept in memory only. |
 | `GuestRecognition.swift` | Guest recognition: lines up each face and turns it into a faceprint with SFace (Core ML), then compares it with the guests'. |

@@ -32,7 +32,7 @@ enum HideCategory: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .people: return "Faces, except guests"
-        case .text: return "Plates, street signs, building names"
+        case .text: return "Plates, signs, buildings"
         }
     }
     var icon: String {
@@ -114,17 +114,18 @@ struct HideChips: View {
                 Text("\(hide.hidden.count) active")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+            // Both buttons share the row equally, so they're always the same size.
+            HStack(spacing: 6) {
                     ForEach(HideCategory.allCases) { c in
                         let on = hide.hidden.contains(c)
                         Button { hide.toggle(c); onChange() } label: {
                             VStack(spacing: 3) {
                                 Label(c.short, systemImage: c.icon).font(.subheadline.weight(.semibold))
-                                Text(c.detail).font(.caption2).lineLimit(1).minimumScaleFactor(0.8)
+                                Text(c.detail).font(.caption2).lineLimit(2).multilineTextAlignment(.center)
+                                    .minimumScaleFactor(0.8)
                             }
                             .padding(.horizontal, 8)
-                            .frame(minWidth: 150, minHeight: 58)
+                            .frame(maxWidth: .infinity, minHeight: 64)
                             .foregroundStyle(on ? GlassGuardPalette.protected : Color.secondary)
                             .background(on ? GlassGuardPalette.protected.opacity(0.12) : GlassGuardPalette.surface,
                                         in: RoundedRectangle(cornerRadius: 10))
@@ -137,7 +138,6 @@ struct HideChips: View {
                         .accessibilityLabel("\(c.rawValue): \(c.detail)")
                         .accessibilityValue(on ? "On" : "Off")
                     }
-                }
             }
         }
     }

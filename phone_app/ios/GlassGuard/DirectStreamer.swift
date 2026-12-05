@@ -542,8 +542,14 @@ final class DirectStreamer: ObservableObject {
             }
             plateTimes.sort(); fastTimes.sort()
             print("[GlassGuard]   plate detector alone: \(Int(plateTimes[5])) ms median | fast reader alone: \(Int(fastTimes[5])) ms median")
-            print("[GlassGuard]   should blur but didn't: \(missed.isEmpty ? "none" : missed.joined(separator: ", "))"
-                  + " | blurred but shouldn't: \(wrong.isEmpty ? "none" : wrong.joined(separator: ", "))")
+            if SignFinder.shared.available {
+                // The trained model finds signs by how they look, not by reading: plain words drawn on
+                // grey aren't signs to it, so only the boxes it found are listed (check signs live).
+                print("[GlassGuard]   sign model mode: no lines are read; boxes above are the model's")
+            } else {
+                print("[GlassGuard]   should blur but didn't: \(missed.isEmpty ? "none" : missed.joined(separator: ", "))"
+                      + " | blurred but shouldn't: \(wrong.isEmpty ? "none" : wrong.joined(separator: ", "))")
+            }
         }
     }
 }
