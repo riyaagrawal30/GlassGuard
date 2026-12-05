@@ -4,7 +4,8 @@
 //   1. find what to hide with Apple's built-in detectors (Vision, part of iOS):
 //        People -> faces (except recognized guests)
 //        Text   -> our trained models find license plates, street signs and building names
-//                  (SignFinder.swift); no other text is blurred. Without the model files it
+//                  (SignFinder.swift), plus the pretrained plate detector (PlateDetector.swift);
+//                  no other text is blurred. Without the sign model files it
 //                  falls back to reading every line and keeping only those (SensitiveText.swift)
 //   2. blur those boxes (mosaic + soft blur, like pipeline/blur.py), and KEEP blurring each one
 //      for half a second after it was last seen, so a frame where the detector misses (a turn
@@ -188,15 +189,22 @@ final class PhoneBlurPipeline {
     /// checker is sure it's something else (SignFinder.swift).
     private func signBoxes(_ request: VNCoreMLRequest, image: CIImage) throws -> [CGRect] {
         let found = try SignFinder.shared.signs(from: request, image: image)
+        // The pretrained plate detector (PlateDetector.swift) runs too: it's better at plates than our
+        // model, especially close up. If it fails, the frame is fully blurred (fail closed).
+        guard let plates = PlateDetector.shared.plates(in: image) else { throw DetectorFailed() }
         if logText {
             let kinds: [String: TextKind] = ["plate": .plate, "street_sign": .streetSign, "building_sign": .buildingName]
             let lines = found.map { f -> (String, TextKind) in
                 ("[\(f.kind) \(String(format: "%.2f", f.score)), checker: \(f.checkerSaid ?? "not run")]",
                  f.blur ? (kinds[f.kind] ?? .plate) : .other)
-            }
-            lock.lock(); lastLines = lines; lastPlates = found.filter { $0.kind == "plate" }.count; lock.unlock()
+            } + plates.map { _ in ("[plate detector]", TextKind.plate) }
+            lock.lock()
+            lastLines = lines
+            lastPlates = found.filter { $0.kind == "plate" }.count + plates.count
+            lock.unlock()
         }
-        return found.filter(\.blur).map { $0.box.insetBy(dx: -$0.box.width * textMargin, dy: -$0.box.height * textMargin) }
+        return (found.filter(\.blur).map(\.box) + plates)
+            .map { $0.insetBy(dx: -$0.width * textMargin, dy: -$0.height * textMargin) }
     }
 
     struct DetectorFailed: Error {}
