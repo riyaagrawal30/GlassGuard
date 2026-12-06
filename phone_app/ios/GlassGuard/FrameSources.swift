@@ -31,7 +31,10 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
 
     static let outputWidth = 1280, outputHeight = 720
 
-    private let queue = DispatchQueue(label: "glassguard.camera")
+    private let queue = DispatchQueue(label: "glassguard.camera")   // frames (and the blur) run here
+    /// Turning the camera on/off and flipping run on their own queue, as Apple recommends: on the
+    /// frame queue a flip had to wait behind frames being blurred (up to 1.3 s measured).
+    private let sessionQueue = DispatchQueue(label: "glassguard.camera.session")
     private let output = AVCaptureVideoDataOutput()
     private var input: AVCaptureDeviceInput?
     private(set) var position: AVCaptureDevice.Position =
@@ -42,6 +45,7 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     private var minInterval: CFTimeInterval = 1.0 / 15
     private var lastFrame: CFTimeInterval = 0
     private var lastSize = CGSize.zero
+    private var flipAsked: CFTimeInterval = 0   // when the last flip was asked for (timing log)
     private var rotation: AVCaptureDevice.RotationCoordinator?   // keeps the picture level as the phone turns
     private var rotationWatch: NSKeyValueObservation?
 
@@ -49,7 +53,7 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     func prepare(completion: @escaping (Bool) -> Void) {
         AVCaptureDevice.requestAccess(for: .video) { granted in
             guard granted else { DispatchQueue.main.async { completion(false) }; return }
-            self.queue.async {
+            self.sessionQueue.async {
                 let ok = self.configure()
                 if ok && !self.paused && !self.session.isRunning { self.session.startRunning() }
                 DispatchQueue.main.async { completion(ok) }
@@ -61,9 +65,9 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     func stop() { queue.async { self.sending = false } }
 
     /// Turn the camera off when another source is chosen (saves battery, frees the camera).
-    func pause() { queue.async { self.paused = true; if self.session.isRunning { self.session.stopRunning() } } }
+    func pause() { sessionQueue.async { self.paused = true; if self.session.isRunning { self.session.stopRunning() } } }
     func resume() {
-        queue.async {
+        sessionQueue.async {
             self.paused = false
             if self.configured && !self.session.isRunning { self.session.startRunning() }
         }
@@ -71,7 +75,9 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
 
     /// Switch between the back and front camera. Works mid-stream: frames keep flowing.
     func flip(completion: ((AVCaptureDevice.Position) -> Void)? = nil) {
-        queue.async {
+        let asked = CACurrentMediaTime()
+        sessionQueue.async {
+            let began = CACurrentMediaTime()
             let target: AVCaptureDevice.Position = self.position == .back ? .front : .back
             guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: target),
                   let newInput = try? AVCaptureDeviceInput(device: device) else { return }
@@ -86,7 +92,11 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
                 self.session.addInput(old)   // couldn't switch: keep the old camera
             }
             self.session.commitConfiguration()
+            let switched = CACurrentMediaTime()
             self.followRotation(of: self.input?.device ?? device)
+            self.flipAsked = asked
+            print(String(format: "[GlassGuard] flip timing: waited %.0f ms to start, switching took %.0f ms",
+                         (began - asked) * 1000, (switched - began) * 1000))
             print("[GlassGuard] camera: now using the \(self.position == .front ? "front" : "back") camera")
             let now = self.position
             DispatchQueue.main.async { completion?(now) }
@@ -215,6 +225,11 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let raw = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if flipAsked > 0 {
+            print(String(format: "[GlassGuard] flip timing: first picture from the new camera %.0f ms after the tap",
+                         (CACurrentMediaTime() - flipAsked) * 1000))
+            flipAsked = 0
+        }
         if let handler = rawSnapshotHandler {
             rawSnapshotHandler = nil
             let image = CIImage(cvPixelBuffer: raw)

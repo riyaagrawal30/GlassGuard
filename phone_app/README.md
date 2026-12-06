@@ -17,7 +17,7 @@ It has two tabs: **Stream** (go live on Twitch) and **Recordings** (saved copies
 Before going live:
 - **Hide** (People · Plates · Text · Location): tap to choose what to blur. With **Laptop webcam** these switch the laptop pipeline's categories on and off (`faces`, `text_plates`, `location`). With **Phone**, People turns face blurring on or off and Text/Plates turns text blurring on or off (plates are text to the detector); Screens and Location aren't covered on the phone yet.
 - **Guests (recognized and not blurred)** → **Scan**: the preview shows the phone camera with a face guide (also in Laptop webcam mode); point it at the guest, ask them to hold still, and tap Scan.
-  - The app guides the guest through 5 pictures, two seconds apart: facing the camera, head turned slightly left, slightly right, chin up, chin down. Each must show exactly one face, and each must agree with the front view (same person), or the scan asks to retake. Five views instead of three keep more of the guest's later frames clear (see the LFW test below).
+  - The scan is a quick burst: 5 pictures in about 1.5 s while the guest faces the camera and turns their head a little. Each must show exactly one face, and each must agree with the first (same person). A picture with no usable face (a blink, turned too far) is retaken instead of failing the scan. A ring of ticks around the face fills green as the pictures are taken and closes into a green circle with a check mark when the scan worked. Five views instead of three keep more of the guest's later frames clear (see the LFW test below).
   - Each face becomes a **faceprint**: 128 numbers from a pretrained face-recognition model (see "Guest recognition" below).
   - Tick "This person agreed…", then add them as Guest 1, 2… with **no names**.
   - Following the product doc, faces and faceprints are kept **in memory only** (never saved) and **deleted when a live stream ends**. Long-press a guest to remove them.
@@ -127,7 +127,7 @@ When guests were scanned, every face found in a frame is also checked against th
 1. **Find:** Vision finds the face and 5 points on it: both eyes, the nose tip, the mouth corners.
 2. **Line up:** the face is straightened and cut out at 112×112 with those points in fixed places (the standard layout the model was trained on).
 3. **Faceprint:** **SFace**, a pretrained face-recognition network from OpenCV's model zoo (Apache-2.0, 99.4% on the LFW face benchmark), turns it into 128 numbers. Same person → similar numbers.
-4. **Decide:** the face stays clear only if it's close enough to a guest's faceprint (similarity **≥ 0.55**, ≥ 0.65 for a face under 48 px wide) **in two frames in a row** at the same place. Everything in doubt is blurred: no model, eyes or mouth not found, a face under 48 px wide, a low score, a one-frame lookalike, or more than 4 faces (only the 4 biggest are checked).
+4. **Decide:** the face stays clear only if it's close enough to a guest's faceprint (similarity **≥ 0.50**, ≥ 0.60 for a face under 48 px wide) **in two frames in a row** at the same place. Everything in doubt is blurred: no model, eyes or mouth not found, a face under 40 px wide, a low score, a one-frame lookalike, or more than 4 faces (only the 4 biggest are checked).
 
 **Measured on an iPhone 18 Pro** (`-glassguard-faceid-check`, front camera, about 1,000 frames each):
 - The scanned guest scored **0.92–0.99** facing the camera (0.58 at worst while moving) and was left clear in every frame after the first.
@@ -140,11 +140,11 @@ When guests were scanned, every face found in a frame is also checked against th
 | Setup | Threshold | Guest's other photos left clear | Strangers left clear |
 |---|---|---|---|
 | 3-picture scan (before) | 0.50 | 99.3% | 1 of 124,241 |
-| 5-picture scan | 0.50 | 99.6% | 2 |
-| **5-picture scan (now)** | **0.55** | **99.0%** | **0** |
+| **5-picture scan (now)** | **0.50** | **99.6%** | **2** |
+| 5-picture scan | 0.55 | 99.0% | 0 |
 | 5-picture scan + learning the guest during the stream | 0.55 | 99.4% | 1 |
 
-OpenCV suggests 0.363 for SFace: there 0.6% of strangers would get through. GlassGuard uses **0.55 with 5 pictures**, because showing a stranger is worse than blurring a guest for a moment. "Learning" (adding a confident match to the guest's faceprints mid-stream) helped guests a little but let a stranger through, so it's left out. These are still photos; on the phone a face must also match in two frames in a row, which makes a stranger slipping through rarer still. Still to test on the phone: more people, lighting and angles.
+OpenCV suggests 0.363 for SFace: there 0.6% of strangers would get through. GlassGuard uses **0.50 with 5 pictures**. I tried 0.55 for a day: on these photos it let no stranger through, but on the phone a guest's own weaker frames score around 0.58, so at 0.55 the guest flickered between clear and blurred. At 0.50, 2 single photos out of 124,241 got through; on the phone a stranger would also have to match in two frames in a row. "Learning" (adding a confident match to the guest's faceprints mid-stream) helped guests a little but let a stranger through, so it's left out. These are still photos; on the phone a face must also match in two frames in a row, which makes a stranger slipping through rarer still. Still to test on the phone: more people, lighting and angles.
 
 **The model file** (`ios/GlassGuard/SFace.mlpackage`, 18 MB) stays out of git like all models. Build it once with `ios/tools/make_face_model.py` (the commands are at the top of that file): it downloads nothing itself. It converts OpenCV's `face_recognition_sface_2021dec.onnx` to Core ML and checks that the result matches OpenCV's own SFace. Without the file, the app still builds and runs, but nobody is recognized: every face stays blurred and the Guests row says so.
 
@@ -183,6 +183,7 @@ With **Save a copy** on:
 - **Phone source to Twitch, Test mode, with "Save a copy" on:**
   - Twitch answered "Publishing".
   - **Flipping to the front camera mid-stream** kept the stream going at 29–30 fps with 0 skipped frames.
+- **Flip speed (Dec 6):** tap to the new camera's first picture took 0.7–1.9 s, because the flip waited behind frames being blurred on the same queue. Flipping now has its own queue: **0.49–0.56 s** over 4 flips (`-glassguard-flip-check`), most of it the camera hardware switching, and the preview frosts over the moment you tap.
   - The saved copy **plays 14.7 s, 720×1280**, with 0 skipped frames.
 - **Laptop webcam source** (simulator → laptop server): the app found the laptop and started its camera, recording and stream, then stopped them all. The laptop saved blurred.mp4 + original.mp4, both H.264.
 - **A network that blocks replies:** the app now gives up after 10 s with "No answer from the server while doing the handshake", instead of waiting forever.
@@ -205,7 +206,7 @@ With **Save a copy** on:
 | `SignFinder.swift` | The Text filter's trained models: the sign finder (boxes) and the checker (close-up look at each box). |
 | `SignDetector.mlpackage`, `SignChecker.mlpackage` (not in git) | Our trained sign models, made by `ios/tools/sign_model/train.py`. |
 | `DataSessions.swift` | Record only: session folders, `session.json`, the session log form, .zip export. |
-| `HideAndGuests.swift` | The two Hide buttons (People, Text) and the guest face scan (5 guided pictures → faceprints), with guests kept in memory only. |
+| `HideAndGuests.swift` | The two Hide buttons (People, Text) and the guest face scan (a quick burst of 5 pictures → faceprints), with guests kept in memory only. |
 | `GuestRecognition.swift` | Guest recognition: lines up each face and turns it into a faceprint with SFace (Core ML), then compares it with the guests'. |
 | `SFace.mlpackage` (not in git) | The face-recognition model, made by `ios/tools/make_face_model.py`. |
 | `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Keeps the delay low: skips frames once ~0.5 s is queued, lowers the bitrate on a slow network, measures the phone delay. |

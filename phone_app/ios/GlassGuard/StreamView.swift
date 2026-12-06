@@ -42,6 +42,8 @@ struct StreamView: View {
     /// Scanning a guest: the preview shows the phone camera with a face guide, and the scan
     /// controls replace the usual ones. (One camera view only: see GuestScanPanel.)
     @State private var scanning = false
+    /// True from the tap on the flip button until the other camera's picture is up.
+    @State private var flipping = false
     @State private var confirmLive = false
     @State private var askSessionLog = false   // Record only: session log before recording
 
@@ -125,6 +127,13 @@ struct StreamView: View {
         .background(GlassGuardPalette.background.ignoresSafeArea())
         .onAppear { switchTo(source); runDeveloperTestIfAsked() }
         .onChange(of: source) { _, new in switchTo(new) }
+        .onChange(of: direct.usingFrontCamera) { _, _ in
+            // The other camera is on; its first picture follows within about 0.2 s.
+            Task {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                withAnimation(.easeOut(duration: 0.25)) { flipping = false }
+            }
+        }
         .sheet(isPresented: $showVideoImport) { VideoImportSheet() }
         .sheet(isPresented: $showSettings) { StreamSettingsSheet(source: source) }
         .sheet(isPresented: $askSessionLog) {
@@ -209,8 +218,15 @@ struct StreamView: View {
                     Text(cameraMessage).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                if flipping {   // instant answer to the tap while the camera switches
+                    Rectangle().fill(.ultraThinMaterial)
+                        .overlay(Image(systemName: "arrow.triangle.2.circlepath.camera")
+                            .font(.largeTitle).foregroundStyle(.white.opacity(0.9)))
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
                 // Flip between back and front camera. Works while streaming.
-                Button { direct.flipCamera() } label: {
+                Button { flip() } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(.white)
@@ -232,9 +248,8 @@ struct StreamView: View {
                 }
             }
             .overlay {
-                if scanning {   // face guide
-                    Circle().strokeBorder(Color.white.opacity(0.75), style: StrokeStyle(lineWidth: 3, dash: [10]))
-                        .padding(50).allowsHitTesting(false)
+                if scanning {   // face guide: a ring that fills green as the scan takes pictures
+                    FaceScanRing().padding(30)
                 }
             }
             .overlay(alignment: .bottomLeading) {
@@ -283,6 +298,17 @@ struct StreamView: View {
                      : "Connected to \(laptop.server!.name).\nPress the button below to turn on its camera.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).padding()
             }
+    }
+
+    // MARK: - Camera flip
+
+    private func flip() {
+        withAnimation(.easeIn(duration: 0.12)) { flipping = true }
+        direct.flipCamera()
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)   // in case the switch didn't happen
+            if flipping { withAnimation(.easeOut(duration: 0.25)) { flipping = false } }
+        }
     }
 
     // MARK: - Guest scan
@@ -416,6 +442,8 @@ struct StreamView: View {
     //   -glassguard-text-check [s]                      back camera: every 2 s logs the text lines read and which are blurred
     //   -glassguard-faceid-check [s]                    scan whoever faces the front camera as a guest, then
     //                                                   log for s seconds how often they're recognized
+    //   -glassguard-flip-check                          flip the camera 4 times and log how long each takes
+    //   -glassguard-ring-demo                           play the guest scan ring without a camera (works in Simulator)
     //   -glassguard-record   -glassguard-flip-after <s>   -glassguard-stop-after <s>
 
     private func runDeveloperTestIfAsked() {
@@ -428,6 +456,33 @@ struct StreamView: View {
         let flipAfter = value("-glassguard-flip-after").flatMap(Double.init)
         let stopAfter = value("-glassguard-stop-after").flatMap(Double.init)
 
+        if args.contains("-glassguard-ring-demo") {
+            // Play the scan ring without a camera (for checking the animation, also in Simulator).
+            Task {
+                beginScan()
+                let ring = ScanProgress.shared
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                ring.start()
+                for n in 1...5 {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    ring.advance(to: Double(n) / 5)
+                }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                ring.finish()
+            }
+            return
+        }
+        if args.contains("-glassguard-flip-check") {
+            // Flip the camera a few times with the preview on, to time it (see "flip timing" lines).
+            Task {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                for _ in 0..<4 {
+                    direct.flipCamera()
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+            }
+            return
+        }
         if args.contains("-glassguard-scan-check") {
             // Open the guest scan screen, close it, then report the main preview's camera connection.
             Task {
