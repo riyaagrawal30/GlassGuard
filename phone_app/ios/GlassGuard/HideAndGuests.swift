@@ -15,7 +15,7 @@
 //   Guests can be added before going live or mid-stream (Phone source): the stream keeps going
 //   during the scan and the new guest stays blurred until they're added. Removing a guest
 //   (long-press) blurs them again from the next frame.
-//   The scan takes five pictures a moment apart (front, two slight turns, chin up, chin down).
+//   The scan is a quick burst: five pictures in about 1.5 s while the guest turns a little.
 //   Each must show exactly one face, which is turned into a faceprint (GuestRecognition.swift). While streaming from the Phone, a face that matches
 //   a guest's faceprints is left clear; every other face is blurred.
 
@@ -194,6 +194,77 @@ struct GuestsRow: View {
     }
 }
 
+// MARK: - The scan ring (drawn on the camera view while scanning)
+//
+// A ring of tick marks around the face guide. Each picture the scan takes lights the next part
+// of the ring green; when the scan succeeds the ring closes into a solid green circle with a
+// check mark (and a success tap), and when it fails the ring resets (with an error tap).
+
+@MainActor final class ScanProgress: ObservableObject {
+    static let shared = ScanProgress()
+    enum Phase { case idle, scanning, done, failed }
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var fraction: Double = 0
+    private let tap = UIImpactFeedbackGenerator(style: .light)
+    private let result = UINotificationFeedbackGenerator()
+
+    func start() { phase = .scanning; fraction = 0; tap.prepare(); result.prepare() }
+    func advance(to value: Double) { fraction = min(1, value); tap.impactOccurred() }
+    func finish() { fraction = 1; phase = .done; result.notificationOccurred(.success) }
+    func fail() { phase = .failed; fraction = 0; result.notificationOccurred(.error) }
+    func reset() { phase = .idle; fraction = 0 }
+}
+
+struct FaceScanRing: View {
+    @ObservedObject private var progress = ScanProgress.shared
+    private let ticks = 72
+    @State private var breathe = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let side = min(geo.size.width, geo.size.height)
+            ZStack {
+                if progress.phase == .done {
+                    Circle().stroke(Color.green, lineWidth: max(4, side * 0.02))
+                        .frame(width: side * 0.86, height: side * 0.86)
+                        .transition(.scale(scale: 1.08).combined(with: .opacity))
+                    Image(systemName: "checkmark")
+                        .font(.system(size: side * 0.2, weight: .bold))
+                        .foregroundStyle(.green)
+                        .transition(.scale(scale: 0.3).combined(with: .opacity))
+                } else {
+                    ForEach(0..<ticks, id: \.self) { i in
+                        let lit = Double(i) < progress.fraction * Double(ticks) - 0.01
+                        Capsule()
+                            .fill(lit ? Color.green : Color.white.opacity(idleOpacity))
+                            .frame(width: max(2, side * 0.009), height: side * (lit ? 0.075 : 0.05))
+                            .offset(y: -side * 0.43)
+                            .rotationEffect(.degrees(Double(i) / Double(ticks) * 360))
+                            // Light the ticks one after another, sweeping round the ring.
+                            .animation(.easeOut(duration: 0.18).delay(Double(i % (ticks / 5)) * 0.012), value: lit)
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .animation(.spring(response: 0.45, dampingFraction: 0.65), value: progress.phase)
+        }
+        .allowsHitTesting(false)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { breathe = true }
+        }
+        .onDisappear { progress.reset() }
+    }
+
+    private var idleOpacity: Double {
+        switch progress.phase {
+        case .scanning: return breathe ? 0.85 : 0.45   // gently pulses while it works
+        case .failed: return 0.35
+        default: return 0.6
+        }
+    }
+}
+
 // MARK: - The face scan (shown in place of the Stream tab's controls)
 //
 // The scan uses the Stream tab's own camera view (with a face guide drawn on it) instead of
@@ -231,6 +302,7 @@ struct GuestScanPanel: View {
                 Toggle("This person agreed to appear on stream without blur", isOn: $agreed).font(.footnote)
                 HStack {
                     Button("Retake") {
+                        ScanProgress.shared.reset()
                         self.found = nil
                         prints = []
                         agreed = false
@@ -252,20 +324,25 @@ struct GuestScanPanel: View {
         }
     }
 
-    /// Guide the guest through five views (see GuestScan.capture).
+    /// A quick burst of pictures (see GuestScan.capture), shown as the ring on the camera view.
     private func scan() {
         scanning = true
+        let ring = ScanProgress.shared
+        ring.start()
         Task {
-            let result = await GuestScan.capture(camera: direct.camera) { prompt in
-                message = prompt
-            }
+            let result = await GuestScan.capture(camera: direct.camera,
+                                                 onPrompt: { prompt in message = prompt },
+                                                 onProgress: { ring.advance(to: $0) })
             scanning = false
             switch result {
-            case let .failure(problem): message = problem
+            case let .failure(problem):
+                message = problem
+                ring.fail()
             case let .success(face, faceprints):
                 found = face
                 prints = faceprints
                 message = "Face found. Check the guest agreed, then add them."
+                ring.finish()
             }
         }
     }
@@ -278,31 +355,25 @@ enum GuestScan {
         case failure(String)
     }
 
-    /// Guided scans take a front view, two slight turns and a slight look up and down: on the LFW
-    /// test (tools/face_check/) five views kept 99.0% of a guest's later photos clear at the 0.55
-    /// threshold, against 98.2% for three. The developer check can still take a quick burst
-    /// without prompts. Every picture must show the same face.
+    /// A quick burst: about 1.5 s for five pictures while the guest turns their head a little, so
+    /// the guest has prints from more than one angle (on the LFW test, five views kept more of a
+    /// guest's later photos clear than three). A picture with no usable face (a blink, turned too
+    /// far) is skipped and retaken, up to a few times, instead of failing the scan.
+    /// Every picture must show the same face.
     static func capture(camera: PhoneCameraSource, pictures: Int = 5,
-                        onPrompt: (@MainActor (String) -> Void)? = nil) async -> Result {
+                        onPrompt: (@MainActor (String) -> Void)? = nil,
+                        onProgress: (@MainActor (Double) -> Void)? = nil) async -> Result {
         guard FaceRecognizer.shared.available else {
             return .failure("This build has no face model (phone_app/ios/tools/make_face_model.py), so guests can't be recognized.")
         }
         var thumbnail: UIImage?
         var prints: [[Float]] = []
-        let prompts = [
-            "Face the camera and hold still.",
-            "Turn your head slightly left and hold still.",
-            "Turn your head slightly right and hold still.",
-            "Lift your chin slightly and hold still.",
-            "Lower your chin slightly and hold still.",
-        ]
-        for n in 0..<(onPrompt == nil ? pictures : prompts.count) {
-            if let onPrompt {
-                await onPrompt(prompts[n])
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-            } else if n > 0 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
+        var tries = 0, lastProblem = ""
+        if let onPrompt { await onPrompt("Face the camera and slowly turn your head a little left and right.") }
+        while prints.count < pictures {
+            tries += 1
+            if tries > pictures + 6 { return .failure(lastProblem) }
+            if tries > 1 { try? await Task.sleep(nanoseconds: 250_000_000) }
             guard let image = await withCheckedContinuation({ done in camera.snapshot { done.resume(returning: $0) } }) else {
                 return .failure("Couldn't get a picture. Try again.")
             }
@@ -319,12 +390,14 @@ enum GuestScan {
                 box = box.insetBy(dx: -box.width * 0.25, dy: -box.height * 0.25).intersection(CGRect(x: 0, y: 0, width: w, height: h))
                 return (1, faceprint, image.cropping(to: box))
             }.value
-            if found.count == 0 { return .failure("No face found. Move closer and make sure the face is lit.") }
             if found.count > 1 { return .failure("\(found.count) faces found. Scan one guest at a time.") }
             guard let faceprint = found.faceprint else {
-                return .failure("The face is too small or turned away. Move closer and face the camera.")
+                lastProblem = found.count == 0 ? "No face found. Move closer and make sure the face is lit."
+                                               : "The face is too small or turned away. Move closer and face the camera."
+                continue
             }
             prints.append(faceprint)
+            if let onProgress { await onProgress(Double(prints.count) / Double(pictures)) }
             if thumbnail == nil { thumbnail = found.crop.map { UIImage(cgImage: $0) } }
         }
         // The pictures should all be the same person: each one must agree with the front view.

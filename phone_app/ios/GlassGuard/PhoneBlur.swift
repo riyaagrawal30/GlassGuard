@@ -223,6 +223,10 @@ final class PhoneBlurPipeline {
         let marginFraction = faceMargin / (1 + 2 * faceMargin)
         let guestFace = guest.insetBy(dx: guest.width * marginFraction, dy: guest.height * marginFraction)
         let candidateFace = candidate.insetBy(dx: candidate.width * marginFraction, dy: candidate.height * marginFraction)
+        // A crop that cuts through the guest's face can find part of it (nose and mouth) as a
+        // smaller "face": that box sits inside the guest's face, so it's the guest, not a stranger.
+        // (Anyone else whose face centre is inside the guest's face is hidden behind it anyway.)
+        if guestFace.contains(CGPoint(x: candidateFace.midX, y: candidateFace.midY)) { return true }
         return Self.overlap(guestFace, candidateFace) > 0.4
     }
 

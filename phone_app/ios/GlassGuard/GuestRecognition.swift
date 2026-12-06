@@ -33,10 +33,12 @@ final class FaceRecognizer {
     /// SFace; we ask for more, because letting a stranger through is worse than blurring a guest.
     /// Measured on an iPhone 18 Pro (Dec 3): the scanned guest scored 0.58-0.99, a different
     /// person's face 0.03-0.38 (about 960 frames, never shown).
-    /// Then on LFW (13,233 public test photos, tools/face_check/), with a 5-picture scan: at 0.55
-    /// no stranger got through out of 124,241 tries and 99.0% of the guest's other photos stayed
-    /// clear (at 0.50: 2 strangers got through). In a stream the phone also needs two frames in a row.
-    static let threshold: Float = 0.55
+    /// On LFW (13,233 public test photos, tools/face_check/), with a 5-picture scan, 0.50 kept
+    /// 99.6% of the guest's other photos clear and let 2 of 124,241 strangers through on a single
+    /// photo; 0.55 let none through but, on the phone, blurred the guest in their weaker frames
+    /// (the guest's own lows are around 0.58), which made them flicker. So 0.50, and in a stream
+    /// a stranger would also need to pass in two frames in a row.
+    static let threshold: Float = 0.50
     /// Faces narrower than this (in the 1280 x 720 frame) are too small to recognize: blurred.
     static let minFaceWidth: CGFloat = 40
     // Require a stronger match when the face has fewer pixels to compare.
