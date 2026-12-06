@@ -4,7 +4,8 @@
 //   1. find what to hide with Apple's built-in detectors (Vision, part of iOS):
 //        People -> faces (except recognized guests)
 //        Text   -> our trained models find license plates, street signs and building names
-//                  (SignFinder.swift), plus the pretrained plate detector (PlateDetector.swift);
+//                  (SignFinder.swift), plus the pretrained plate detector (PlateDetector.swift)
+//                  and the careful text reader for building names the model misses (every 0.6 s);
 //                  no other text is blurred. Without the sign model files it
 //                  falls back to reading every line and keeping only those (SensitiveText.swift)
 //   2. blur those boxes (mosaic + soft blur, like pipeline/blur.py), and KEEP blurring each one
@@ -152,7 +153,7 @@ final class PhoneBlurPipeline {
                 if hideText {
                     let t = CACurrentMediaTime()
                     if let signs {
-                        textBoxes = try signBoxes(signs, image: image)
+                        textBoxes = try signBoxes(signs, pixels: pixels, image: image, now: start)
                         stage("sign checker", since: t)
                     } else {
                         textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
@@ -251,8 +252,11 @@ final class PhoneBlurPipeline {
     // MARK: - Text: plates, street signs, building names
 
     /// The trained models' boxes to blur (with margin): every sign the detector found, unless the
-    /// checker is sure it's something else (SignFinder.swift).
-    private func signBoxes(_ request: VNCoreMLRequest, image: CIImage) throws -> [CGRect] {
+    /// checker is sure it's something else (SignFinder.swift), plus two second opinions: the
+    /// pretrained plate detector, and the careful reader for building names (lettering the sign
+    /// model doesn't know, like white letters on a library's glass door).
+    private func signBoxes(_ request: VNCoreMLRequest, pixels: CVPixelBuffer, image: CIImage,
+                           now: CFTimeInterval) throws -> [CGRect] {
         let found = try SignFinder.shared.signs(from: request, image: image)
         // The pretrained plate detector (PlateDetector.swift) runs too: it's better at plates than our
         // model, especially close up. If it fails, the frame is fully blurred (fail closed).
@@ -268,11 +272,179 @@ final class PhoneBlurPipeline {
             lastPlates = found.filter { $0.kind == "plate" }.count + plates.count
             lock.unlock()
         }
-        return (found.filter(\.blur).map(\.box) + plates)
+        let detected = (found.filter(\.blur).map(\.box) + plates)
             .map { $0.insetBy(dx: -$0.width * textMargin, dy: -$0.height * textMargin) }
+        // Building names read by the careful reader: every 0.6 s alongside; in an imported video, on
+        // every frame (there's time, and each frame is handled on its own).
+        let size = image.extent.size
+        if offline {
+            return detected + carefulQueue.sync { carefulBoxes(pixels, size: size, buildingNamesOnly: true).boxes }
+        }
+        lock.lock()
+        let reading = careful
+        let start = !carefulBusy && now - lastCarefulStart >= carefulEvery
+        if start { carefulBusy = true; lastCarefulStart = now }
+        lock.unlock()
+        if start { readCarefully(pixels, size: size, buildingNamesOnly: true) }
+        if !followTextOn {   // the old way (developer comparison): every box as found, readings last 1 s
+            return detected + (reading.size == size && reading.until >= now ? reading.boxes : [])
+        }
+        return followText(pixels, size: size, detected: detected, reading: reading, now: now)
     }
 
     struct DetectorFailed: Error {}
+    // MARK: - Steady text boxes: two sightings to start, then followed
+
+    /// A plate, sign or building name being blurred, followed from frame to frame by Vision's object
+    /// tracker (like a moving face) so the box stays put on it between detections.
+    private struct FollowedText {
+        var request: VNTrackObjectRequest
+        var box: CGRect                   // pixels, origin bottom-left
+        var confirmed: CFTimeInterval     // when a detection or reading last saw it
+        var lasts: CFTimeInterval         // how long it stays without being seen again
+        var lostSince: CFTimeInterval?    // when the tracker lost it (the box then stays where it was)
+    }
+    /// The tracker's confidence dips on blurry or noisy frames while the sign is still there, so a lost
+    /// box stays where it was last seen (the tracker restarts there) and a plate or sign box is dropped
+    /// only if it stays lost this long.
+    let lostFor: CFTimeInterval = 1.0
+    private var followed: [FollowedText] = []
+    /// Boxes seen once and waiting for a second sighting (a box seen in only one frame is never blurred).
+    private var sightings: [(box: CGRect, seen: CFTimeInterval)] = []
+    private var follower = VNSequenceRequestHandler()
+    /// Trackers no longer needed: run once more with isLastFrame so Vision frees them (Vision keeps a
+    /// tracker's state until then, and too many get the app stopped).
+    private var retiring: [VNTrackObjectRequest] = []
+    private var followedSize = CGSize.zero
+    private var followedStamp = 0
+    /// A new box starts being blurred when it's seen again within this time (about 2 frames at 30 fps,
+    /// with room for one missed frame). A real sign starts 1 frame (~33 ms) later; a one-frame stray never shows.
+    let secondSighting: CFTimeInterval = 0.3
+    /// How long a followed box stays without being detected again: plates and signs from the models
+    /// (found most frames), and building names from the careful reader (which misses often: screen
+    /// shimmer, motion). The tracker drops a box sooner if its sign leaves the picture.
+    let modelBoxLasts: CFTimeInterval = 1.0, readNameLasts: CFTimeInterval = 8
+    let maxFollowed = 8
+    /// Off only in the developer follow check, to compare with the old behaviour.
+    var followTextOn = true
+    /// Developer follow check: careful readings so far, and how many found a building name.
+    private(set) var carefulReadings = 0, carefulReadingsWithNames = 0
+    /// Developer follow check: where the followed boxes are now, and boxes seen only once (not blurred).
+    var followedBoxes: [CGRect] { followed.map(\.box) }
+    private(set) var seenOnce = 0, lostByTracker = 0, timedOut = 0
+
+    private static func observation(_ box: CGRect, size: CGSize) -> VNDetectedObjectObservation {
+        VNDetectedObjectObservation(boundingBox: VNNormalizedRectForImageRect(box, Int(size.width), Int(size.height)))
+    }
+    private static func tracker(for box: CGRect, size: CGSize) -> VNTrackObjectRequest {
+        let request = VNTrackObjectRequest(detectedObjectObservation: observation(box, size: size))
+        request.trackingLevel = .accurate
+        return request
+    }
+    /// Puts a followed box exactly where it was just detected (same tracker, new starting point).
+    private func reaim(_ i: Int, at box: CGRect, size: CGSize) {
+        followed[i].request.inputObservation = Self.observation(box, size: size)
+        followed[i].box = box
+        followed[i].lostSince = nil
+    }
+
+    /// The text boxes to blur in this frame:
+    ///   1. every followed box is moved along with what it's on (dropped if the tracker loses it);
+    ///   2. a detection on a followed box re-confirms it and puts it exactly where it was detected;
+    ///   3. a new detection is blurred only from its second sighting on, then followed;
+    ///   4. a new reading's building names are followed at once (reading is already careful), and any
+    ///      text it read on a followed name re-confirms it (even misread: "MEMORIAL LIBRAR");
+    ///   5. a box not seen again for `modelBoxLasts` / `readNameLasts` is dropped.
+    private func followText(_ pixels: CVPixelBuffer, size: CGSize, detected: [CGRect],
+                            reading: (boxes: [CGRect], until: CFTimeInterval, size: CGSize, lines: [CGRect], stamp: Int),
+                            now: CFTimeInterval) -> [CGRect] {
+        if size != followedSize {
+            followed = []; sightings = []; retiring = []; follower = VNSequenceRequestHandler(); followedSize = size
+        }
+        let full = CGRect(origin: .zero, size: size)
+        func usable(_ box: CGRect) -> CGRect? {
+            let b = box.intersection(full)
+            return b.isNull || b.width < 8 || b.height < 8 ? nil : b
+        }
+        func same(_ a: CGRect, _ b: CGRect) -> Bool {
+            Self.overlap(a, b) > 0.2 || a.contains(CGPoint(x: b.midX, y: b.midY)) || b.contains(CGPoint(x: a.midX, y: a.midY))
+        }
+        // 1. Move followed boxes.
+        for request in retiring { request.isLastFrame = true }
+        if !followed.isEmpty || !retiring.isEmpty {
+            try? follower.perform(followed.map(\.request) + retiring, on: pixels, orientation: .up)
+            retiring = []
+            followed = followed.compactMap { item in
+                var moved = item
+                guard let seen = item.request.results?.first as? VNDetectedObjectObservation, seen.confidence >= 0.3 else {
+                    let since = item.lostSince ?? now
+                    // Gone for a second: the sign left the picture. A building name the reader found stays
+                    // until no reading sees text there for `readNameLasts` (readings miss it often).
+                    if item.lasts != readNameLasts && now - since > lostFor {
+                        retiring.append(item.request)
+                        lostByTracker += 1
+                        return nil
+                    }
+                    moved.lostSince = since
+                    item.request.inputObservation = Self.observation(item.box, size: size)   // restart where it was
+                    return moved
+                }
+                moved.lostSince = nil
+                item.request.inputObservation = seen
+                moved.box = VNImageRectForNormalizedRect(seen.boundingBox, Int(size.width), Int(size.height))
+                return moved
+            }
+        }
+        var extra: [CGRect] = []   // confirmed boxes with no free tracker: blurred anyway (fail closed)
+        // 2 + 3. This frame's detections.
+        sightings.removeAll { now - $0.seen > secondSighting }
+        for raw in detected {
+            guard let box = usable(raw) else { continue }
+            if let i = followed.firstIndex(where: { same($0.box, box) }) {
+                reaim(i, at: box, size: size)
+                followed[i].confirmed = now
+                followed[i].lasts = max(followed[i].lasts, modelBoxLasts)
+            } else if let j = sightings.firstIndex(where: { same($0.box, box) }) {
+                sightings.remove(at: j)
+                if followed.count < maxFollowed {
+                    followed.append(FollowedText(request: Self.tracker(for: box, size: size), box: box, confirmed: now, lasts: modelBoxLasts))
+                } else {
+                    extra.append(box)
+                }
+            } else {
+                sightings.append((box, now))
+                seenOnce += 1
+            }
+        }
+        // 4. A new careful reading.
+        if reading.size == size && reading.stamp != followedStamp {
+            followedStamp = reading.stamp
+            for i in followed.indices where followed[i].lasts == readNameLasts
+                && reading.lines.contains(where: { $0.intersects(followed[i].box) }) {
+                followed[i].confirmed = now
+            }
+            for raw in reading.boxes {
+                guard let box = usable(raw) else { continue }
+                if let i = followed.firstIndex(where: { same($0.box, box) }) {
+                    followed[i].confirmed = now
+                    followed[i].lasts = readNameLasts
+                    if box.width * box.height > followed[i].box.width * followed[i].box.height {   // the whole sign
+                        reaim(i, at: box, size: size)
+                    }
+                } else if followed.count < maxFollowed {
+                    followed.append(FollowedText(request: Self.tracker(for: box, size: size), box: box, confirmed: now, lasts: readNameLasts))
+                } else {
+                    extra.append(box)
+                }
+            }
+        }
+        // 5. Forget what hasn't been seen for a while.
+        retiring += followed.filter { now - $0.confirmed > $0.lasts }.map(\.request)
+        timedOut += followed.filter { now - $0.confirmed > $0.lasts }.count
+        followed.removeAll { now - $0.confirmed > $0.lasts }
+        return followed.map(\.box) + extra
+    }
+
     /// The careful reader starts at most this often, and its boxes last `carefulHold`, so there's
     /// no gap between readings. Apple's text reader does one reading at a time, so the frame
     /// after a careful start waits for it (~70 ms instead of ~15 ms): back to back it slowed
@@ -291,7 +463,9 @@ final class PhoneBlurPipeline {
         Self.useCPU(request)
         return request
     }()
-    private var careful: (boxes: [CGRect], until: CFTimeInterval, size: CGSize) = ([], 0, .zero)
+    /// The latest careful reading: its sensitive boxes, how long they count, the frame size, every
+    /// line it read (to re-confirm followed names), and a count that goes up with each reading.
+    private var careful: (boxes: [CGRect], until: CFTimeInterval, size: CGSize, lines: [CGRect], stamp: Int) = ([], 0, .zero, [], 0)
     private(set) var lastPlates = 0
 
     /// The boxes (with margin) of the text to blur in this frame, from three sources:
@@ -346,25 +520,47 @@ final class PhoneBlurPipeline {
 
     /// One careful reading of a frame on its own thread; its sensitive boxes are used by the
     /// following frames for `carefulHold` (and from then on stay blurred while seen, via `held`).
-    private func readCarefully(_ pixels: CVPixelBuffer, size: CGSize) {
+    /// `buildingNamesOnly`: with the trained sign model, reading only adds building names (and the
+    /// rest of their sign); plates and street signs come from the models.
+    private func readCarefully(_ pixels: CVPixelBuffer, size: CGSize, buildingNamesOnly: Bool = false) {
         carefulQueue.async { [weak self] in
             guard let self else { return }
-            let request = self.carefulRequest
-            var boxes: [CGRect] = []
-            if (try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])) != nil {
-                let read = (request.results ?? []).map {
-                    SensitiveText.Line(text: $0.topCandidates(1).first?.string ?? "",
-                                       box: VNImageRectForNormalizedRect($0.boundingBox, Int(size.width), Int(size.height)))
-                }
-                for (line, kind) in zip(read, SensitiveText.classify(lines: read)) where kind.hide {
-                    boxes.append(line.box.insetBy(dx: -line.box.width * self.textMargin, dy: -line.box.height * self.textMargin))
-                }
-            }
+            let (boxes, lines) = self.carefulBoxes(pixels, size: size, buildingNamesOnly: buildingNamesOnly)
             self.lock.lock()
-            self.careful = (boxes, CACurrentMediaTime() + self.carefulHold, size)
+            self.careful = (boxes, CACurrentMediaTime() + self.carefulHold, size, lines, self.careful.stamp + 1)
+            self.carefulReadings += 1   // (developer follow check)
+            if !boxes.isEmpty { self.carefulReadingsWithNames += 1 }
             self.carefulBusy = false
             self.lock.unlock()
         }
+    }
+
+    /// One careful reading: the boxes (padded) of its sensitive lines, and every line it read.
+    /// For building names, the lines of one sign are joined into one box. Only on carefulQueue.
+    private func carefulBoxes(_ pixels: CVPixelBuffer, size: CGSize, buildingNamesOnly: Bool) -> (boxes: [CGRect], lines: [CGRect]) {
+        let request = carefulRequest
+        guard (try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])) != nil else { return ([], []) }
+        let read = (request.results ?? []).map {
+            SensitiveText.Line(text: $0.topCandidates(1).first?.string ?? "",
+                               box: VNImageRectForNormalizedRect($0.boundingBox, Int(size.width), Int(size.height)))
+        }
+        let picked = buildingNamesOnly ? SensitiveText.buildingNameLines(read)
+                                       : zip(read.indices, SensitiveText.classify(lines: read)).filter { $0.1.hide }.map(\.0)
+        let padded = picked.map { read[$0].box.insetBy(dx: -read[$0].box.width * textMargin, dy: -read[$0].box.height * textMargin) }
+        return (buildingNamesOnly ? Self.joinSigns(padded) : padded, read.map(\.box))
+    }
+
+    /// Joins boxes that touch or nearly touch (lines of one sign) into one box per sign.
+    static func joinSigns(_ boxes: [CGRect]) -> [CGRect] {
+        var signs: [CGRect] = []
+        for box in boxes {
+            var joined = box
+            while let i = signs.firstIndex(where: { $0.insetBy(dx: -joined.height * 0.5, dy: -joined.height * 0.5).intersects(joined) }) {
+                joined = joined.union(signs.remove(at: i))
+            }
+            signs.append(joined)
+        }
+        return signs
     }
 
     // MARK: - Guests

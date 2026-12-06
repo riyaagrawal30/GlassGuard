@@ -17,6 +17,7 @@
 //   Record only      no Twitch: saves the ORIGINAL video + a session log, for training data
 
 import AVFoundation
+import os
 import Vision
 import SwiftUI
 
@@ -515,6 +516,98 @@ final class DirectStreamer: ObservableObject {
     func runRecordOnlyTest() async {
         mode = .recordOnly
         await startRecordOnly(place: "Developer test", wearer: "self-test", people: [], notes: "automatic test")
+    }
+
+    /// Developer follow check: plays a still picture (a slide copied into the app's Documents) as a
+    /// 10 s moving, slightly blurry, noisy "camera" clip through the LIVE blur (Text only), twice:
+    /// first without following read building names (a reading's boxes last 1 s), then with it.
+    /// `sign` is the sign's place in the picture (pixels, origin top-left); logs how many frames
+    /// had it blurred.
+    func runFollowCheck(path: String, sign: CGRect) {
+        guard let source = CIImage(contentsOf: URL(fileURLWithPath: path)) else {
+            print("[GlassGuard] follow check: can't open \(path)"); return
+        }
+        UIApplication.shared.isIdleTimerDisabled = true   // a locked phone slows the app right down
+        DispatchQueue.global(qos: .userInitiated).async {
+            let w = source.extent.width, h = source.extent.height
+            let signBL = CGRect(x: sign.minX, y: h - sign.maxY, width: sign.width, height: sign.height)
+            let cropW = min(w, h * 16 / 9), cropH = cropW * 9 / 16
+            let base = CGAffineTransform(translationX: -(w - cropW) / 2, y: -(h - cropH) / 2)
+                .concatenating(CGAffineTransform(scaleX: 1280 / cropW, y: 1280 / cropW))
+            let context = CIContext()
+            var pool: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                               kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720,
+                                               kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &pool)
+            let noise = CIFilter(name: "CIRandomGenerator")!.outputImage!
+            for following in [false, true] {
+                let blur = PhoneBlurPipeline()
+                blur.hideFaces = false; blur.hideText = true; blur.followTextOn = following
+                var blurred = 0, inView = 0
+                var perSecond: [String] = []
+                let frames = 300, start = CACurrentMediaTime()
+                for n in 0..<frames { autoreleasepool {   // free each frame's pictures (this loop isn't the camera's)
+                    let t = Double(n) / 30
+                    // Hand-held camera: drifts, zooms a little, focus and light come and go, sensor noise.
+                    let zoom = 0.9 + 0.06 * sin(2 * .pi * t / 3)   // a bit farther away than the slide
+                    let move = CGAffineTransform(translationX: -640, y: -360).concatenating(CGAffineTransform(scaleX: zoom, y: zoom))
+                        .concatenating(CGAffineTransform(translationX: 640 + 25 * sin(2 * .pi * t / 2.3), y: 360 + 15 * sin(2 * .pi * t / 1.7)))
+                    let place = base.concatenating(move)
+                    let grain = noise.transformed(by: CGAffineTransform(translationX: CGFloat(n * 37 % 500), y: CGFloat(n * 91 % 500)))
+                        .applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: 0.08, y: 0, z: 0, w: 0),
+                            "inputGVector": CIVector(x: 0, y: 0.08, z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: 0.08, w: 0),
+                            "inputBiasVector": CIVector(x: -0.04, y: -0.04, z: -0.04, w: 0)])
+                    let frame = source.transformed(by: place).clampedToExtent()
+                        .applyingGaussianBlur(sigma: 0.6 + 1.4 * (0.5 + 0.5 * sin(2 * .pi * t / 1.3)))
+                        .applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.3 * sin(2 * .pi * t / 2.9)])
+                        .applyingFilter("CIAdditionCompositing", parameters: ["inputBackgroundImage": grain])
+                        .cropped(to: CGRect(x: 0, y: 0, width: 1280, height: 720))
+                    var buffer: CVPixelBuffer?
+                    CVPixelBufferPoolCreatePixelBuffer(nil, pool!, &buffer)
+                    guard let buffer else { return }
+                    context.render(frame, to: buffer, bounds: CGRect(x: 0, y: 0, width: 1280, height: 720), colorSpace: CGColorSpaceCreateDeviceRGB())
+                    // Is the middle of the sign blurred? Unblurred pixels come out exactly as they went in.
+                    let target = signBL.applying(place).insetBy(dx: signBL.width * 0.1, dy: signBL.height * 0.1)
+                        .intersection(CGRect(x: 0, y: 0, width: 1280, height: 720))
+                    guard let out = blur.process(buffer) else { return }
+                    if target.width > 20, target.height > 20 {
+                        inView += 1
+                        // Fine detail in a patch: how far each pixel is from a softened copy. The blur wipes
+                        // it out; colour processing alone doesn't.
+                        func detail(_ image: CIImage, _ rect: CGRect) -> Int {
+                            let patch = image.cropped(to: rect)
+                            let soft = patch.clampedToExtent().applyingGaussianBlur(sigma: 2).cropped(to: rect)
+                            let diff = patch.applyingFilter("CIDifferenceBlendMode", parameters: ["inputBackgroundImage": soft])
+                                .applyingFilter("CIAreaAverage", parameters: ["inputExtent": CIVector(cgRect: rect)])
+                            var px = [UInt8](repeating: 0, count: 4)
+                            context.render(diff, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
+                            return Int(px[0]) + Int(px[1]) + Int(px[2])
+                        }
+                        // Both straight from their frame buffers, so they're compared the same way.
+                        let was = detail(CIImage(cvPixelBuffer: buffer), target)
+                        let now = detail(CIImage(cvPixelBuffer: out.buffer), target)
+                        if n < 3 || n % 15 == 0 {
+                            func r(_ b: CGRect) -> String { "x\(Int(b.minX))-\(Int(b.maxX)) y\(Int(b.minY))-\(Int(b.maxY))" }
+                            print("[GlassGuard] follow check frame \(n): sign detail \(was) -> \(now); sign at \(r(target)); "
+                                  + "followed \(blur.followedBoxes.map(r))")
+                        }
+                        if now * 2 < was { blurred += 1 }
+                    }
+                    if n % 30 == 29 {
+                        perSecond.append("\(blurred)")
+                        print("[GlassGuard] follow check second \((n + 1) / 30): followed \(blur.followedBoxes.count), "
+                              + "free memory \(os_proc_available_memory() / 1_000_000) MB")
+                    }
+                    let due = start + Double(n + 1) / 30   // real time, like a camera
+                    let wait = due - CACurrentMediaTime()
+                    if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                } }
+                print("[GlassGuard] follow check (\(following ? "steady boxes ON" : "steady boxes off, old")): sign blurred in "
+                      + "\(blurred) of \(inView) frames (\(inView > 0 ? 100 * blurred / inView : 0)%); running total each second "
+                      + "\(perSecond.joined(separator: " ")); careful readings \(blur.carefulReadings), "
+                      + "\(blur.carefulReadingsWithNames) found the name; boxes seen only once (not blurred): \(blur.seenOnce); dropped: tracker lost \(blur.lostByTracker), not seen again \(blur.timedOut)")
+            }
+        }
     }
 
     /// Run a known picture through the same steps as camera frames (the camera's frame conversion,
