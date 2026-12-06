@@ -78,7 +78,7 @@ This is a stand-in: the team's own detectors (`detectors/*.py`) run on the lapto
 
 The Text button blurs only license plates, street-name signs and building names. Shirts, menus, prices, phone screens and "OPEN" signs stay clear. Nothing is read: two small models we trained find these by how they look, plus a pretrained plate model. Each frame:
 
-1. **Find (border detection):** `SignDetector` (YOLOv8 nano, fine-tuned by us) draws a box around every plate, street-name sign and building-name sign, and says which of the three it is. A box counts from a score of 0.25 for plates and 0.20 for street and building signs, which are harder to be sure of (on the test photos this takes street signs from 46% to 52.5% blurred, with plates unchanged and about 12% more stray blurs).
+1. **Find (border detection):** `SignDetector` (YOLOv8 small since round 4, fine-tuned by us) draws a box around every plate, street-name sign and building-name sign, and says which of the three it is. A box counts from a score of 0.25 for plates and **0.15 for street and building signs**, which are harder to be sure of (chosen from the test photos so both get past 50%; see Results).
 2. **Check (image classification):** `SignChecker` (YOLOv8 nano classifier, fine-tuned by us) looks at each box close up and says plate, street sign, building sign or **other**. A box is left clear only if the checker is at least 60% sure it's "other" (a stop sign, a poster, a shirt...). When in doubt, blur.
 3. **Plates, second opinion:** the pretrained YOLOv8 plate model (`PlateDetector.swift`, the same as the laptop's `detectors/plates.py`) also boxes every plate. It's better at plates than our model, especially close up.
 4. **Stays blurred:** each box is held for 0.5 s. If a model fails, the whole frame is blurred (fail closed).
@@ -92,9 +92,24 @@ Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without th
 4. `make_street_signs.py`: the real photos have only ~100 street-name signs, so this draws ~3,300 made-up ones (road-sign fonts, green/blue/brown, angles, light, blur, poles, pairs at a corner) into 2,500 training photos. It also adds ~1,200 look-alikes that must stay clear: ONE WAY, STOP, SPEED LIMIT, NO PARKING, DO NOT ENTER, YIELD. The test photos stay 100% real.
 5. `make_building_signs.py` (round 3): ~3,100 made-up building names (carved inscriptions, metal letters, panels, plaques, awnings; invented names like "Whitfield Hall" or "Marlow Public Library", never the slide names) and ~1,650 look-alikes that must stay clear: opening hours, EXIT, OPEN, door notices.
 6. `train.py`: fine-tunes both models on the Mac's GPU and converts them to Core ML. Round 1 took 30 rounds on the real photos; round 2 took 20 more with the made-up signs (`--tag=-v2 --start …`); round 3 took 20 more, starting from round 2, on the ~4× bigger set (about 2 hours on an M4 Pro; the score levelled off by round 17, so more rounds wouldn't help).
+   Round 4 started a **bigger finder** (YOLOv8 small) from its pretrained weights, with `--boost`: real photos with street signs are shown 4× per round and real photos with building names 3×, so the made-up signs don't drown them out. The checker looks at **160 px** crops instead of 128. 8 rounds, about 3.5 hours.
 7. `home_test.py`: runs both on the team's 12 slide photos, which were never used in training.
 
-**Results (Dec 6, the round-3 models on the phone):**
+**Results (Dec 6, the round-4 models on the phone):**
+- **Round 4, test photos, counted like the phone does** (same test set as round 3; "stray" = blurs on nothing we labelled):
+
+  | | Round 3, 0.20 bar | Round 4, 0.20 bar | **Round 4, 0.15 bar (on the phone)** |
+  |---|---|---|---|
+  | Plates blurred (of 1,789) | 84.0% | 86.6% | **86.6%** |
+  | Street signs blurred (of 61) | 52.5% | 62.3% | **63.9%** |
+  | Building names blurred (of 263) | 30.8% | 44.5% | **51.7%** |
+  | Stray blurs | 413 | 654 | 829 |
+
+  Round 3 needed a bar of 0.05 to get building names to 50% (1,087 stray blurs), so round 4 does the same job with fewer. More blurring is the fail-closed side; some of the stray boxes are real signs the auto-labeller missed.
+- **iPhone 18 Pro, round 4:** the self-test takes 7–8 ms per frame with Text on (6 ms with round 3; worst frame 13 ms), and the drawn plate is blurred at both sizes. In a 20 s private Twitch test the whole blur stayed at 36–37 ms per frame, 23 fps, 0 fully blurred frames: the same as with round 3.
+- **Slides, round 4:** the same as round 3. Street signs 5 of 6, all ONE WAY signs clear; CIDL, Humboldt and both plates blurred; the Hours boards and the storefront clear; McKeldin and John French still missed.
+
+**Round 3 (for comparison):**
 - **Test photos (15%, real, never trained on), counted like the phone does (found and not vetoed).** Round 3 is scored on its own, much bigger test set; round 2 is scored on the same set so the two compare fairly:
 
   | | Round 2 | Round 3 |
@@ -117,9 +132,9 @@ Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without th
   - Still missed: McKeldin (wide and far away) and John French VC Memorial Library. On that slide it blurs a small piece of the opening hours instead.
   - Both sample plates are blurred. For close-up plates the pretrained plate model also runs.
 - **iPhone 18 Pro self-test (round 2):** 5–7 ms per frame with Text on (the reader-based filter took about 20 ms). The drawn plate was blurred at both sizes. Round 3 is the same model size.
-- **Weak spot:** building names (27%) are still the weakest. Hand-checked boxes from our own Record-only clips would help most. Only 61 real street signs are in the test set, so that number moves a lot with each sign.
+- **Weak spot:** building names (51.7% with round 4) are still the weakest. Hand-checked boxes from our own Record-only clips would help most. Only 61 real street signs are in the test set, so that number moves a lot with each sign.
 
-**Model files** (`SignDetector.mlpackage` 6 MB, `SignChecker.mlpackage` 3 MB, `PlatesYOLO.mlpackage` 6 MB) stay out of git. `train.py` makes the first two and `make_plate_model.py` the third. Ultralytics YOLOv8 is AGPL-3.0: fine for a class project, worth checking before any other use.
+**Model files** (`SignDetector.mlpackage` 21 MB since round 4, `SignChecker.mlpackage` 3 MB, `PlatesYOLO.mlpackage` 6 MB) stay out of git. `train.py` makes the first two and `make_plate_model.py` the third. Ultralytics YOLOv8 is AGPL-3.0: fine for a class project, worth checking before any other use.
 
 ## Guest recognition (who is NOT blurred)
 

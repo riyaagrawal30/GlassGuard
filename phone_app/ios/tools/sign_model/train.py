@@ -15,10 +15,11 @@ phone_app/ios/GlassGuard/SignDetector.mlpackage and SignChecker.mlpackage (kept 
     # round 2 (after make_street_signs.py): carry on from round 1's finder, keep both for comparing
     .venv-signs/bin/python phone_app/ios/tools/sign_model/train.py --tag=-v2 --epochs 20 \
         --start data/signs/runs/detector/weights/best.pt
-    # round 4: a bigger finder ("small" instead of "nano"), real street and building photos shown
-    # more often (--boost), and a sharper checker (bigger crops)
-    .venv-signs/bin/python phone_app/ios/tools/sign_model/train.py --tag=-v4 --epochs 25 \
-        --start yolov8s.pt --boost --checker-start yolov8s-cls.pt --checker-imgsz 160
+    # round 4 (what's on the phone): a bigger finder ("small" instead of "nano"), real street and
+    # building photos shown more often (--boost), and a sharper checker (bigger crops). 8 rounds
+    # took about 3.5 hours on an M4 Pro.
+    .venv-signs/bin/python phone_app/ios/tools/sign_model/train.py --tag=-v4 --epochs 8 \
+        --start yolov8s.pt --boost --checker-start yolov8n-cls.pt --checker-imgsz 160 --checker-epochs 15
 """
 
 import argparse
