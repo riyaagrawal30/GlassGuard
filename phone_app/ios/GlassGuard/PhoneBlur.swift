@@ -100,8 +100,14 @@ final class PhoneBlurPipeline {
 
     func process(_ pixels: CVPixelBuffer, presentationTime: TimeInterval? = nil) -> Output? {
         let start = CACurrentMediaTime()
-        // Video composition can request frames out of order.
-        if offline { held.removeAll() }
+        // An imported video runs on its own clock (the frame's time in the video), so held and followed
+        // boxes last as long as they do live, however fast the export goes. Frames come in order; if
+        // one doesn't, or time jumps, everything is forgotten and starts again from that frame.
+        let clock = offline ? (presentationTime ?? 0) : start
+        if offline {
+            if !followTextOn || !(clock > lastClock && clock - lastClock <= 0.5) { forgetTimeline() }
+            lastClock = clock
+        }
         let image = CIImage(cvPixelBuffer: pixels)
         let extent = image.extent
         var found: [Region] = []
@@ -153,10 +159,10 @@ final class PhoneBlurPipeline {
                 if hideText {
                     let t = CACurrentMediaTime()
                     if let signs {
-                        textBoxes = try signBoxes(signs, pixels: pixels, image: image, now: start)
+                        textBoxes = try signBoxes(signs, pixels: pixels, image: image, now: clock)
                         stage("sign checker", since: t)
                     } else {
-                        textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
+                        textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: clock)
                         stage("plates + rules", since: t)
                     }
                 }
@@ -192,7 +198,7 @@ final class PhoneBlurPipeline {
         if !offline && (CACurrentMediaTime() - start) * 1000 > budgetMs { status = "late" }
 
         // Hold each box for half a second after it was last seen (forget them if the picture changes size).
-        let now = CACurrentMediaTime()
+        let now = offline ? clock : CACurrentMediaTime()
         if extent.size != heldFrameSize { held = []; heldFrameSize = extent.size }
         held.removeAll { $0.until < now }
         // A new detection replaces the held box it overlaps (same face or sign seen again), so each
@@ -275,10 +281,18 @@ final class PhoneBlurPipeline {
         let detected = (found.filter(\.blur).map(\.box) + plates)
             .map { $0.insetBy(dx: -$0.width * textMargin, dy: -$0.height * textMargin) }
         // Building names read by the careful reader: every 0.6 s alongside; in an imported video, on
-        // every frame (there's time, and each frame is handled on its own).
+        // every frame (there's time). Then both are followed the same way (steady boxes).
         let size = image.extent.size
         if offline {
-            return detected + carefulQueue.sync { carefulBoxes(pixels, size: size, buildingNamesOnly: true).boxes }
+            let (names, lines) = carefulQueue.sync { carefulBoxes(pixels, size: size, buildingNamesOnly: true) }
+            if !followTextOn { return detected + names }   // the old way: each frame on its own
+            lock.lock()
+            careful = (names, now + carefulHold, size, lines, careful.stamp + 1)
+            let reading = careful
+            carefulReadings += 1
+            if !names.isEmpty { carefulReadingsWithNames += 1 }
+            lock.unlock()
+            return followText(pixels, size: size, detected: detected, reading: reading, now: now)
         }
         lock.lock()
         let reading = careful
@@ -325,8 +339,17 @@ final class PhoneBlurPipeline {
     /// shimmer, motion). The tracker drops a box sooner if its sign leaves the picture.
     let modelBoxLasts: CFTimeInterval = 1.0, readNameLasts: CFTimeInterval = 8
     let maxFollowed = 8
-    /// Off only in the developer follow check, to compare with the old behaviour.
+    /// Off only in the developer follow check, to compare with the old behaviour (for an imported
+    /// video: every frame on its own, nothing held or followed).
     var followTextOn = true
+    /// An imported video's clock at the previous frame.
+    private var lastClock: CFTimeInterval = -1
+    /// Forgets every held and followed box (an imported video jumped, or ran backwards).
+    private func forgetTimeline() {
+        held.removeAll()
+        retiring += followed.map(\.request)
+        followed = []; sightings = []
+    }
     /// Developer follow check: careful readings so far, and how many found a building name.
     private(set) var carefulReadings = 0, carefulReadingsWithNames = 0
     /// Developer follow check: where the followed boxes are now, and boxes seen only once (not blurred).

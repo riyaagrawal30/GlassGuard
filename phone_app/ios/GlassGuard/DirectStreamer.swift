@@ -540,8 +540,12 @@ final class DirectStreamer: ObservableObject {
                                                kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720,
                                                kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &pool)
             let noise = CIFilter(name: "CIRandomGenerator")!.outputImage!
-            for following in [false, true] {
-                let blur = PhoneBlurPipeline()
+            // Live without and with steady boxes, then the same clip as an imported video (its own clock,
+            // as fast as it goes), the old way and with steady boxes.
+            for (name, imported, following) in [("live, steady boxes off (old)", false, false),
+                                                ("live, steady boxes ON", false, true),
+                                                ("imported video, frame by frame (old)", true, false), ("imported video, steady boxes", true, true)] {
+                let blur = PhoneBlurPipeline(offline: imported)
                 blur.hideFaces = false; blur.hideText = true; blur.followTextOn = following
                 var blurred = 0, inView = 0
                 var perSecond: [String] = []
@@ -569,7 +573,7 @@ final class DirectStreamer: ObservableObject {
                     // Is the middle of the sign blurred? Unblurred pixels come out exactly as they went in.
                     let target = signBL.applying(place).insetBy(dx: signBL.width * 0.1, dy: signBL.height * 0.1)
                         .intersection(CGRect(x: 0, y: 0, width: 1280, height: 720))
-                    guard let out = blur.process(buffer) else { return }
+                    guard let out = blur.process(buffer, presentationTime: imported ? t : nil) else { return }
                     if target.width > 20, target.height > 20 {
                         inView += 1
                         // Fine detail in a patch: how far each pixel is from a softened copy. The blur wipes
@@ -598,11 +602,11 @@ final class DirectStreamer: ObservableObject {
                         print("[GlassGuard] follow check second \((n + 1) / 30): followed \(blur.followedBoxes.count), "
                               + "free memory \(os_proc_available_memory() / 1_000_000) MB")
                     }
-                    let due = start + Double(n + 1) / 30   // real time, like a camera
+                    let due = start + Double(n + 1) / 30   // real time, like a camera (an import goes as fast as it can)
                     let wait = due - CACurrentMediaTime()
-                    if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                    if !imported && wait > 0 { Thread.sleep(forTimeInterval: wait) }
                 } }
-                print("[GlassGuard] follow check (\(following ? "steady boxes ON" : "steady boxes off, old")): sign blurred in "
+                print("[GlassGuard] follow check (\(name), \(String(format: "%.1f", CACurrentMediaTime() - start)) s): sign blurred in "
                       + "\(blurred) of \(inView) frames (\(inView > 0 ? 100 * blurred / inView : 0)%); running total each second "
                       + "\(perSecond.joined(separator: " ")); careful readings \(blur.carefulReadings), "
                       + "\(blur.carefulReadingsWithNames) found the name; boxes seen only once (not blurred): \(blur.seenOnce); dropped: tracker lost \(blur.lostByTracker), not seen again \(blur.timedOut)")
