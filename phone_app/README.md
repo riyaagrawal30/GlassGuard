@@ -17,7 +17,7 @@ It has two tabs: **Stream** (go live on Twitch) and **Recordings** (saved copies
 Before going live:
 - **Hide** (People · Plates · Text · Location): tap to choose what to blur. With **Laptop webcam** these switch the laptop pipeline's categories on and off (`faces`, `text_plates`, `location`). With **Phone**, People turns face blurring on or off and Text/Plates turns text blurring on or off (plates are text to the detector); Screens and Location aren't covered on the phone yet.
 - **Guests (recognized and not blurred)** → **Scan**: the preview shows the phone camera with a face guide (also in Laptop webcam mode); point it at the guest, ask them to hold still, and tap Scan.
-  - The app takes 3 pictures a quarter second apart. Each must show exactly one face, and the three must agree (same person), or the scan asks to retake.
+  - The app guides the guest through 5 pictures, two seconds apart: facing the camera, head turned slightly left, slightly right, chin up, chin down. Each must show exactly one face, and each must agree with the front view (same person), or the scan asks to retake. Five views instead of three keep more of the guest's later frames clear (see the LFW test below).
   - Each face becomes a **faceprint**: 128 numbers from a pretrained face-recognition model (see "Guest recognition" below).
   - Tick "This person agreed…", then add them as Guest 1, 2… with **no names**.
   - Following the product doc, faces and faceprints are kept **in memory only** (never saved) and **deleted when a live stream ends**. Long-press a guest to remove them.
@@ -77,7 +77,7 @@ This is a stand-in: the team's own detectors (`detectors/*.py`) run on the lapto
 
 The Text button blurs only license plates, street-name signs and building names. Shirts, menus, prices, phone screens and "OPEN" signs stay clear. Nothing is read: two small models we trained find these by how they look, plus a pretrained plate model. Each frame:
 
-1. **Find (border detection):** `SignDetector` (YOLOv8 nano, fine-tuned by us) draws a box around every plate, street-name sign and building-name sign, and says which of the three it is.
+1. **Find (border detection):** `SignDetector` (YOLOv8 nano, fine-tuned by us) draws a box around every plate, street-name sign and building-name sign, and says which of the three it is. A box counts from a score of 0.25 for plates and 0.20 for street and building signs, which are harder to be sure of (on the test photos this takes street signs from 46% to 52.5% blurred, with plates unchanged and about 12% more stray blurs).
 2. **Check (image classification):** `SignChecker` (YOLOv8 nano classifier, fine-tuned by us) looks at each box close up and says plate, street sign, building sign or **other**. A box is left clear only if the checker is at least 60% sure it's "other" (a stop sign, a poster, a shirt...). When in doubt, blur.
 3. **Plates, second opinion:** the pretrained YOLOv8 plate model (`PlateDetector.swift`, the same as the laptop's `detectors/plates.py`) also boxes every plate. It's better at plates than our model, especially close up.
 4. **Stays blurred:** each box is held for 0.5 s. If a model fails, the whole frame is blurred (fail closed).
@@ -85,34 +85,38 @@ The Text button blurs only license plates, street-name signs and building names.
 Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without the sign model files, the app falls back to the older reader + rules filter (`SensitiveText.swift`).
 
 **How it was trained** (`ios/tools/sign_model/`, commands at the top of each file):
-1. `build_dataset.py`: 6,000 street photos from Open Images V7 (CC BY), 1,200 of them with plates.
+1. `build_dataset.py`: street photos from Open Images V7 (CC BY). Round 3 (`--more`) took every usable one: 19,519 photos, 8,144 of them with plates (from Open Images' full plate list).
 2. `auto_label.py`: OWLv2, a pretrained open-vocabulary detector (Apache-2.0), boxes sign-like things.
 3. `make_training_sets.py` + `read_signs.swift`: Apple's text reader reads each box once (only for labelling, never on the phone) to sort it: street name, building name, plate, or other (parking and traffic-rule signs). A short name counts as a street sign only on a green or blue sign; otherwise it may be a shop. Unclear boxes are greyed out so they don't teach anything wrong. 85% train / 15% test.
 4. `make_street_signs.py`: the real photos have only ~100 street-name signs, so this draws ~3,300 made-up ones (road-sign fonts, green/blue/brown, angles, light, blur, poles, pairs at a corner) into 2,500 training photos. It also adds ~1,200 look-alikes that must stay clear: ONE WAY, STOP, SPEED LIMIT, NO PARKING, DO NOT ENTER, YIELD. The test photos stay 100% real.
-5. `train.py`: fine-tunes both models on the Mac's GPU and converts them to Core ML. Round 1 took 30 rounds on the real photos; round 2 took 20 more with the made-up signs (`--tag=-v2 --start …`).
-6. `home_test.py`: runs both on the team's 12 slide photos, which were never used in training.
+5. `make_building_signs.py` (round 3): ~3,100 made-up building names (carved inscriptions, metal letters, panels, plaques, awnings; invented names like "Whitfield Hall" or "Marlow Public Library", never the slide names) and ~1,650 look-alikes that must stay clear: opening hours, EXIT, OPEN, door notices.
+6. `train.py`: fine-tunes both models on the Mac's GPU and converts them to Core ML. Round 1 took 30 rounds on the real photos; round 2 took 20 more with the made-up signs (`--tag=-v2 --start …`); round 3 took 20 more, starting from round 2, on the ~4× bigger set (about 2 hours on an M4 Pro; the score levelled off by round 17, so more rounds wouldn't help).
+7. `home_test.py`: runs both on the team's 12 slide photos, which were never used in training.
 
-**Results (Dec 5, the round-2 models on the phone):**
-- **Test photos (15%, real, never trained on), counted like the phone does (found and not vetoed):**
+**Results (Dec 6, the round-3 models on the phone):**
+- **Test photos (15%, real, never trained on), counted like the phone does (found and not vetoed).** Round 3 is scored on its own, much bigger test set; round 2 is scored on the same set so the two compare fairly:
 
-  | | Round 1 | Round 2 |
+  | | Round 2 | Round 3 |
   |---|---|---|
-  | Plates blurred | 75% of 280 | 72% |
-  | Street signs blurred | 38% of 24 | 42% |
-  | Building names blurred | 11% of 64 | 14% |
+  | Plates blurred (of 1,789) | 71% | **84%** |
+  | Street signs blurred (of 61) | 48% | 46% (one sign fewer) |
+  | Building names blurred (of 263) | 18% | **27%** |
+  | Blurs on nothing we labelled | 246 of 1,598 | 368 of 1,964 |
 
-  The pretrained plate model adds to the plate number on the phone.
+  With the lower 0.20 bar for street and building signs (added after these numbers): street signs 52.5%, building names 30.8%, plates 84.0%, 413 blurs on nothing labelled.
+
+  The pretrained plate model adds to the plate number on the phone. Many "blurs on nothing labelled" are real signs the auto-labeller missed; the rest is the price of blurring more (fail closed).
 - **Slides, street signs:**
   - Round 1 got 3 of 6 (Broadway, Thatcher, Ransom) and boxed a ONE WAY sign instead of Walnut St.
   - Round 2 gets 5 of 6 (adding Walnut St and President St). It misses Utica Ave, which is small and seen side-on.
-  - All three ONE WAY signs now stay clear.
-- **Slides, other:**
-  - Found Humboldt County Library.
-  - Missed McKeldin, CIDL and the John French library name.
-  - Still wrongly blurs an "Hours" sign.
-  - Our model misses close-up plates; the pretrained plate model is there for those.
-- **iPhone 18 Pro self-test:** 5–7 ms per frame with Text on (the reader-based filter took about 20 ms). The drawn plate was blurred at both sizes.
-- **Weak spot:** building names (14%). The same trick, made-up building signs, is harder because they vary much more. Hand-checked boxes from our own Record-only clips would help most. Only 24 real street signs are in the test set, so those numbers move a lot with each sign.
+  - Round 3 keeps the same 5 of 6. All three ONE WAY signs stay clear.
+- **Slides, building names (round 3):**
+  - Found Humboldt County Library, and now the CIDL (Clarkston Independence District Library) sign too.
+  - The Humboldt "Hours of Operation" board now stays clear (round 2 blurred it).
+  - Still missed: McKeldin (wide and far away) and John French VC Memorial Library. On that slide it blurs a small piece of the opening hours instead.
+  - Both sample plates are blurred. For close-up plates the pretrained plate model also runs.
+- **iPhone 18 Pro self-test (round 2):** 5–7 ms per frame with Text on (the reader-based filter took about 20 ms). The drawn plate was blurred at both sizes. Round 3 is the same model size.
+- **Weak spot:** building names (27%) are still the weakest. Hand-checked boxes from our own Record-only clips would help most. Only 61 real street signs are in the test set, so that number moves a lot with each sign.
 
 **Model files** (`SignDetector.mlpackage` 6 MB, `SignChecker.mlpackage` 3 MB, `PlatesYOLO.mlpackage` 6 MB) stay out of git. `train.py` makes the first two and `make_plate_model.py` the third. Ultralytics YOLOv8 is AGPL-3.0: fine for a class project, worth checking before any other use.
 
@@ -123,7 +127,7 @@ When guests were scanned, every face found in a frame is also checked against th
 1. **Find:** Vision finds the face and 5 points on it: both eyes, the nose tip, the mouth corners.
 2. **Line up:** the face is straightened and cut out at 112×112 with those points in fixed places (the standard layout the model was trained on).
 3. **Faceprint:** **SFace**, a pretrained face-recognition network from OpenCV's model zoo (Apache-2.0, 99.4% on the LFW face benchmark), turns it into 128 numbers. Same person → similar numbers.
-4. **Decide:** the face stays clear only if it's close enough to a guest's faceprint (similarity **≥ 0.50**) **in two frames in a row** at the same place. Everything in doubt is blurred: no model, eyes or mouth not found, a face under 48 px wide, a low score, a one-frame lookalike, or more than 4 faces (only the 4 biggest are checked).
+4. **Decide:** the face stays clear only if it's close enough to a guest's faceprint (similarity **≥ 0.55**, ≥ 0.65 for a face under 48 px wide) **in two frames in a row** at the same place. Everything in doubt is blurred: no model, eyes or mouth not found, a face under 48 px wide, a low score, a one-frame lookalike, or more than 4 faces (only the 4 biggest are checked).
 
 **Measured on an iPhone 18 Pro** (`-glassguard-faceid-check`, front camera, about 1,000 frames each):
 - The scanned guest scored **0.92–0.99** facing the camera (0.58 at worst while moving) and was left clear in every frame after the first.
@@ -131,7 +135,16 @@ When guests were scanned, every face found in a frame is also checked against th
 - Blur with recognition: **18 ms** per frame (p95 22–27 ms), no fail-closed frames.
 - **Added mid-stream** (`-glassguard-midstream-scan`, private Twitch test): blurred in all 156 frames before the scan; the stream stayed at 28–29 fps with 0 skipped frames during the scan; afterwards shown in 57 of the first 58 frames.
 
-OpenCV suggests 0.363 for SFace; GlassGuard uses 0.50 because showing a stranger is worse than blurring a guest. Tested with one guest and one stranger so far: more people, lighting and angles still need testing.
+**Tested on LFW** (`ios/tools/face_check/`): "Labeled Faces in the Wild" is a public set of 13,233 news photos of 5,749 people, in all kinds of light and angles. A Mac tool runs every photo through the app's own code (Vision + `GuestRecognition.swift` + SFace), then plays guest scan: for each of the 311 people with 6+ photos, some photos are the scan and the rest are the guest coming back; 124,241 photos of other people are strangers.
+
+| Setup | Threshold | Guest's other photos left clear | Strangers left clear |
+|---|---|---|---|
+| 3-picture scan (before) | 0.50 | 99.3% | 1 of 124,241 |
+| 5-picture scan | 0.50 | 99.6% | 2 |
+| **5-picture scan (now)** | **0.55** | **99.0%** | **0** |
+| 5-picture scan + learning the guest during the stream | 0.55 | 99.4% | 1 |
+
+OpenCV suggests 0.363 for SFace: there 0.6% of strangers would get through. GlassGuard uses **0.55 with 5 pictures**, because showing a stranger is worse than blurring a guest for a moment. "Learning" (adding a confident match to the guest's faceprints mid-stream) helped guests a little but let a stranger through, so it's left out. These are still photos; on the phone a face must also match in two frames in a row, which makes a stranger slipping through rarer still. Still to test on the phone: more people, lighting and angles.
 
 **The model file** (`ios/GlassGuard/SFace.mlpackage`, 18 MB) stays out of git like all models. Build it once with `ios/tools/make_face_model.py` (the commands are at the top of that file): it downloads nothing itself. It converts OpenCV's `face_recognition_sface_2021dec.onnx` to Core ML and checks that the result matches OpenCV's own SFace. Without the file, the app still builds and runs, but nobody is recognized: every face stays blurred and the Guests row says so.
 
@@ -192,7 +205,7 @@ With **Save a copy** on:
 | `SignFinder.swift` | The Text filter's trained models: the sign finder (boxes) and the checker (close-up look at each box). |
 | `SignDetector.mlpackage`, `SignChecker.mlpackage` (not in git) | Our trained sign models, made by `ios/tools/sign_model/train.py`. |
 | `DataSessions.swift` | Record only: session folders, `session.json`, the session log form, .zip export. |
-| `HideAndGuests.swift` | The two Hide buttons (People, Text) and the guest face scan (3 pictures → faceprints), with guests kept in memory only. |
+| `HideAndGuests.swift` | The two Hide buttons (People, Text) and the guest face scan (5 guided pictures → faceprints), with guests kept in memory only. |
 | `GuestRecognition.swift` | Guest recognition: lines up each face and turns it into a faceprint with SFace (Core ML), then compares it with the guests'. |
 | `SFace.mlpackage` (not in git) | The face-recognition model, made by `ios/tools/make_face_model.py`. |
 | `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Keeps the delay low: skips frames once ~0.5 s is queued, lowers the bitrate on a slow network, measures the phone delay. |

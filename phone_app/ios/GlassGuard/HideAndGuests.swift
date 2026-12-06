@@ -15,8 +15,8 @@
 //   Guests can be added before going live or mid-stream (Phone source): the stream keeps going
 //   during the scan and the new guest stays blurred until they're added. Removing a guest
 //   (long-press) blurs them again from the next frame.
-//   The scan takes three pictures a moment apart. Each must show exactly one face, which is
-//   turned into a faceprint (GuestRecognition.swift). While streaming from the Phone, a face that matches
+//   The scan takes five pictures a moment apart (front, two slight turns, chin up, chin down).
+//   Each must show exactly one face, which is turned into a faceprint (GuestRecognition.swift). While streaming from the Phone, a face that matches
 //   a guest's faceprints is left clear; every other face is blurred.
 
 import AVFoundation
@@ -252,7 +252,7 @@ struct GuestScanPanel: View {
         }
     }
 
-    /// Guide the guest through three views (see GuestScan.capture).
+    /// Guide the guest through five views (see GuestScan.capture).
     private func scan() {
         scanning = true
         Task {
@@ -278,9 +278,11 @@ enum GuestScan {
         case failure(String)
     }
 
-    /// Guided scans take a front view and two slight turns. The developer check can
-    /// still take a quick burst without prompts. Every picture must show the same face.
-    static func capture(camera: PhoneCameraSource, pictures: Int = 3,
+    /// Guided scans take a front view, two slight turns and a slight look up and down: on the LFW
+    /// test (tools/face_check/) five views kept 99.0% of a guest's later photos clear at the 0.55
+    /// threshold, against 98.2% for three. The developer check can still take a quick burst
+    /// without prompts. Every picture must show the same face.
+    static func capture(camera: PhoneCameraSource, pictures: Int = 5,
                         onPrompt: (@MainActor (String) -> Void)? = nil) async -> Result {
         guard FaceRecognizer.shared.available else {
             return .failure("This build has no face model (phone_app/ios/tools/make_face_model.py), so guests can't be recognized.")
@@ -291,6 +293,8 @@ enum GuestScan {
             "Face the camera and hold still.",
             "Turn your head slightly left and hold still.",
             "Turn your head slightly right and hold still.",
+            "Lift your chin slightly and hold still.",
+            "Lower your chin slightly and hold still.",
         ]
         for n in 0..<(onPrompt == nil ? pictures : prompts.count) {
             if let onPrompt {
@@ -323,11 +327,10 @@ enum GuestScan {
             prints.append(faceprint)
             if thumbnail == nil { thumbnail = found.crop.map { UIImage(cgImage: $0) } }
         }
-        // The pictures should all be the same person: compare every pair.
+        // The pictures should all be the same person: each one must agree with the front view.
+        // (Not every pair: a left turn and a right turn are the two least alike views of one face.)
         var lowest: Float = 1
-        for a in 0..<prints.count {
-            for b in (a + 1)..<prints.count { lowest = min(lowest, FaceRecognizer.similarity(prints[a], prints[b])) }
-        }
+        for b in 1..<max(1, prints.count) { lowest = min(lowest, FaceRecognizer.similarity(prints[0], prints[b])) }
         print("[GlassGuard] guests: scan found 1 face in \(prints.count) pictures, lowest agreement \(String(format: "%.2f", lowest))")
         guard lowest >= 0.5, let thumbnail else { return .failure("The pictures didn't agree. Scan one guest at a time and make smaller turns.") }
         return .success(face: thumbnail, prints: prints)

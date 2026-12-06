@@ -49,24 +49,25 @@ I also found the browser was showing old copies of the dashboard files after upd
 - **Recordings**: with "Save a copy" on (off by default), phone streams are saved on the phone, and laptop streams are saved on the laptop as blurred + original. Both are deleted after 14 days. Laptop recordings can only be downloaded on the laptop itself, because the original is unblurred.
 - **Before going live:**
   - **Hide** buttons: just two, **People** and **Text**. In Laptop webcam mode, People switches the laptop's face detector and Text switches its plates/text/screens detectors (Riya's, which still blur all text and screens).
-  - **Guest face scan**: takes 3 pictures, each with exactly one face. The guest must agree. Faces are numbered, never named, kept in memory only, and deleted when the live stream ends.
+  - **Guest face scan**: takes 5 guided pictures (front, slight turns left and right, chin up and down), each with exactly one face. The guest must agree. Faces are numbered, never named, kept in memory only, and deleted when the live stream ends.
   - **Live on Twitch** (the default, with a confirmation) or **Private test**.
 - **Guest recognition (Phone mode):** scanned guests stay clear and everyone else is blurred.
   - **How:** each face is lined up on its eyes, nose and mouth, then turned into 128 numbers by **SFace**, a pretrained face-recognition model from OpenCV's model zoo (Apache-2.0). I converted it to Core ML with `phone_app/ios/tools/make_face_model.py`, which also checks the result matches OpenCV's own SFace. The model stays out of git, like our other models.
-  - **When a face is shown:** only if it matches a guest with similarity of at least 0.50 in two frames in a row. Anything in doubt is blurred.
+  - **When a face is shown:** only if it matches a guest with similarity of at least 0.55 in two frames in a row. Anything in doubt is blurred.
   - **Tested on my iPhone:** I scored 0.92–0.99 and stayed clear. A photo of someone else scored 0.03–0.38 and was blurred in all ~960 frames. It added about 18 ms per frame.
   - **Mid-stream:** guests can also be scanned while streaming from the Phone. The stream keeps going, and the new guest stays blurred until they're added. On my phone the stream stayed at 29 fps with nothing skipped during the scan, and I was unblurred right after.
-  - **Limits:** this is the phone's own recognizer, separate from the faces lead's tracker on the laptop. I've only tested one guest and one stranger so far.
+  - **Tested on LFW** (13,233 public face photos of 5,749 people; `phone_app/ios/tools/face_check/`): a Mac tool runs every photo through the app's own face code, then plays guest scan with 311 people. With 5 scan pictures at 0.55, 0 of 124,241 strangers were left clear and 99.0% of the guest's other photos were. The old setup (3 pictures at 0.50) let 1 stranger through. That's why I moved to 5 pictures and 0.55. I also tried "learning" the guest during the stream (adding confident matches): guests did a little better, but it let a stranger through, so I left it out.
+  - **Limits:** this is the phone's own recognizer, separate from the faces lead's tracker on the laptop. LFW is still photos of famous people; on the phone I've tested one guest and one stranger so far.
 - **Blurring on the phone:** Phone mode blurs faces with Apple's built-in face finder (Vision), with the same fail-closed rule as the laptop: a frame slower than 150 ms is fully blurred. Screens and location are laptop only.
 - **Text filter (Phone mode):** only license plates, street signs and building names are blurred; nothing is read, so other text stays clear.
   - **How:** two small models I trained (YOLOv8 nano, fine-tuned): a **finder** (border detection) boxes plates, street-name signs and building-name signs, and a **checker** (image classification) looks at each box and can veto it as "other". The pretrained plate model runs alongside. Code: `SignFinder.swift`; training: `phone_app/ios/tools/sign_model/`.
-  - **Training data:** 6,000 Open Images street photos (CC BY), boxed automatically by OWLv2 (Apache-2.0) and sorted by reading each box once on the Mac, plus ~3,300 made-up street-name signs and ~1,200 look-alikes (ONE WAY, STOP…) drawn into the training photos (`make_street_signs.py`). The team's 12 slide photos are kept out as a home test.
-  - **Tested:**
-    - Plates: about 75% found, plus the pretrained plate model.
-    - Street signs: 42% of the real test signs blurred, and 5 of 6 on the slides (3 of 6 before the made-up signs). The ONE WAY signs now stay clear.
-    - Building names are still weak (14%).
+  - **Training data (round 3, Dec 6):** 19,519 Open Images street photos (CC BY), 8,144 with plates, boxed automatically by OWLv2 (Apache-2.0) and sorted by reading each box once on the Mac. Added to that: ~3,200 made-up street-name signs and ~1,200 look-alikes (ONE WAY, STOP…) (`make_street_signs.py`), and ~3,100 made-up building names and ~1,650 look-alikes (opening hours, EXIT, OPEN…) (`make_building_signs.py`). The team's 12 slide photos are kept out as a home test.
+  - **Tested** on the 15% real test photos (never trained on), round 2 → round 3:
+    - Plates: 71% → 84% blurred (of 1,789), plus the pretrained plate model.
+    - Street signs: 48% → 46% (of 61; one sign), and still 5 of 6 on the slides. The ONE WAY signs stay clear. With a lower bar for street and building boxes (0.20 instead of 0.25), street signs reach 52.5% and building names 30.8%, with plates unchanged.
+    - Building names: 18% → 27% (of 263). On the slides it now gets the CIDL sign as well as Humboldt, and leaves the Hours board clear.
     - On the iPhone it takes 5–7 ms per frame (about 20 ms for the old reader).
-  - **Limits:** building names, and a small real street-sign test set (24). The old reader + rules filter (`SensitiveText.swift`) is still the fallback when the model files are missing.
+  - **Limits:** building names are still the weakest (McKeldin and John French missed), and the real street-sign test set is small (61). The old reader + rules filter (`SensitiveText.swift`) is still the fallback when the model files are missing.
 - **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - **Stream delay:** the phone now adds about 16 ms from camera to network (measured in a private Twitch test).
   - **How:** a keyframe every second (Twitch cuts its low-latency stream at keyframes), Apple's low-latency encoder mode, TCP "no delay", a send queue capped at ~0.5 s (it was ~2.4 s), and a bitrate that drops on a slow network instead of letting a delay build.
@@ -76,7 +77,7 @@ I also found the browser was showing old copies of the dashboard files after upd
 **How I tested it.** `python -m pipeline.test_pipeline` runs 10 tests. They check the gate with a crashing detector, garbage boxes, a slow detector, broken and missing frames, and a detector that tries to change the frame. They also check that the key never shows up. I also ran the server with the fake phone: about 15 fps, around 5 ms per frame, no fail-closed frames while sending, and a hold frame once it stopped.
 
 **Not done yet.**
-- Text filter: building names (hand-checked boxes from our Record-only clips), then retrain. Test street signs outdoors with the real camera.
+- Text filter: building names are still the weakest (31%); round 4 (a bigger finder, real street and building photos shown more often) is training; hand-checked boxes from our Record-only clips would help most, then retrain. Test street signs outdoors with the real camera.
 - Tap-to-unblur needs track IDs from the faces detector.
 - Guest recognition on the laptop source (the laptop still blurs every face), and testing the phone's recognizer with more people, lighting and angles.
 - The glasses source in the iPhone app (Meta Wearables Device Access Toolkit).
