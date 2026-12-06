@@ -22,7 +22,9 @@ from ultralytics import YOLO
 ROOT = pathlib.Path(__file__).resolve().parents[4]
 SIGNS = ROOT / "data" / "signs"
 HOME = SIGNS / "home_test"
-MIN_SCORE, OTHER_VETO = 0.25, 0.60   # the same cut-offs as the phone (SignFinder.swift)
+# The same cut-offs as the phone (SignFinder.swift): a bar per kind, and the checker's veto.
+MIN_SCORE = {"plate": 0.25, "street_sign": 0.15, "building_sign": 0.15}
+OTHER_VETO = 0.60
 
 
 def main():
@@ -30,6 +32,7 @@ def main():
     detector = YOLO(str(SIGNS / "runs" / f"detector{tag}" / "weights" / "best.pt"))
     checker = YOLO(str(SIGNS / "runs" / f"checker{tag}" / "weights" / "best.pt"))
     expected = json.loads((HOME / "expected.json").read_text())
+    checker_size = int(checker.ckpt.get("train_args", {}).get("imgsz", 128))   # 128 up to round 3, 160 from round 4
     out = HOME / f"results{tag}"
     out.mkdir(exist_ok=True)
     font = ImageFont.load_default(size=18)
@@ -38,15 +41,17 @@ def main():
         n = path.stem.split("_")[1]
         image = Image.open(path).convert("RGB")
         w, h = image.size
-        result = detector.predict(image, imgsz=640, conf=MIN_SCORE, device="mps", verbose=False)[0]
+        result = detector.predict(image, imgsz=640, conf=min(MIN_SCORE.values()), device="mps", verbose=False)[0]
         draw = ImageDraw.Draw(image)
         lines = []
         for box, cls, score in zip(result.boxes.xyxy.tolist(), result.boxes.cls.tolist(), result.boxes.conf.tolist()):
             x1, y1, x2, y2 = box
             kind = detector.names[int(cls)]
+            if score < MIN_SCORE.get(kind, 0.25):
+                continue
             pw, ph = (x2 - x1) * 0.15, (y2 - y1) * 0.15
             crop = image.crop((max(0, x1 - pw), max(0, y1 - ph), min(w, x2 + pw), min(h, y2 + ph)))
-            said = checker.predict(crop, imgsz=128, device="mps", verbose=False)[0]
+            said = checker.predict(crop, imgsz=checker_size, device="mps", verbose=False)[0]
             label, sure = checker.names[said.probs.top1], float(said.probs.top1conf)
             blur = not (label == "other" and sure >= OTHER_VETO)
             colour = (0, 220, 0) if blur else (230, 0, 0)

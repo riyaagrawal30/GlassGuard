@@ -21,7 +21,7 @@ final class SignFinder {
     /// The detector's lowest score to count a box, per kind (low on purpose: missing a sign is
     /// worse). Street and building signs are harder to be sure of than plates, so their bar is lower;
     /// the numbers come from scoring the test photos (see the README).
-    static let minScore: [String: Float] = ["plate": 0.25, "street_sign": 0.20, "building_sign": 0.20]
+    static let minScore: [String: Float] = ["plate": 0.25, "street_sign": 0.15, "building_sign": 0.15]
     static var lowestScore: Float { minScore.values.min() ?? 0.25 }
     /// The checker must be at least this sure a box is "other" to leave it clear.
     static let otherVeto: Float = 0.60
