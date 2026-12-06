@@ -40,8 +40,13 @@ struct VideoImportSheet: View {
                 if let output {
                     ShareLink(item: output) {
                         Label("Share blurred video", systemImage: "square.and.arrow.up")
+                            .font(.headline)
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .padding(.horizontal, 16)
+                            .background(.white, in: RoundedRectangle(cornerRadius: 12))
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                 }
                 if let error {
                     Text(error).foregroundStyle(.secondary)
