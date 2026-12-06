@@ -6,7 +6,10 @@
 //                                                         └─> "What viewers see" preview on screen
 // Encoding uses the iPhone's hardware H.264 encoder, sending uses our small RTMPS client
 // (no outside library). If the network is slow, frames are skipped, not queued.
-// No sound yet (video only).
+// Sound: the microphone joins the camera session while streaming or saving a copy. SoundSink
+// sends it to Twitch as AAC (AudioEncoder.swift) and into the saved copies, timed on the same
+// clock as the video. "Sound" in ⚙︎ mutes it (silence is sent, so players don't stall).
+// Record only stays silent: those clips are training data for the picture models.
 //
 // Modes:
 //   Live on Twitch   anyone can watch (the app confirms first)
@@ -104,6 +107,34 @@ final class FrameSink {
     }
 }
 
+/// Runs on the camera's audio queue for every piece of mic sound (about 20 ms each).
+final class SoundSink {
+    private let lock = NSLock()
+    private var encoder: AACEncoder?
+    private var recorders: [StreamRecorder] = []
+    private var startTime: CFTimeInterval = 0
+    private var muted = false
+
+    func set(encoder: AACEncoder?, recorders: [StreamRecorder], start: CFTimeInterval) {
+        lock.lock(); self.encoder = encoder; self.recorders = recorders; startTime = start; lock.unlock()
+    }
+    func setMuted(_ on: Bool) { lock.lock(); muted = on; lock.unlock() }
+
+    /// `heardAt`: when the sound was picked up (CACurrentMediaTime clock), so it lines up with the video.
+    func handle(_ sample: CMSampleBuffer, heardAt: CFTimeInterval) {
+        lock.lock()
+        let encoder = encoder, recorders = recorders, start = startTime, muted = muted
+        lock.unlock()
+        guard start > 0 else { return }
+        let seconds = heardAt - start
+        guard seconds >= 0 else { return }   // from before the stream started
+        encoder?.encode(sample, startMs: seconds * 1000, muted: muted)
+        if !recorders.isEmpty, let timed = AudioSamples.retimed(sample, seconds: seconds, silent: muted) {
+            for recorder in recorders { recorder.appendAudio(timed) }
+        }
+    }
+}
+
 @MainActor
 final class DirectStreamer: ObservableObject {
     /// Twitch, except in the developer self-test (a test receiver on the Mac).
@@ -118,6 +149,13 @@ final class DirectStreamer: ObservableObject {
     /// Also save the stream as video on the phone: blurred + original (off by default; deleted after 14 days).
     @Published var saveCopy = UserDefaults.standard.bool(forKey: "saveCopy") {
         didSet { if !developerRun { UserDefaults.standard.set(saveCopy, forKey: "saveCopy") } }
+    }
+    /// Microphone sound in the stream and saved copies (on by default). Off sends silence.
+    @Published var soundOn = UserDefaults.standard.object(forKey: "soundOn") as? Bool ?? true {
+        didSet {
+            soundSink.setMuted(!soundOn)
+            if !developerRun { UserDefaults.standard.set(soundOn, forKey: "soundOn") }
+        }
     }
     /// Preview shows what viewers see (blurred) instead of the plain camera.
     @Published var showViewers = UserDefaults.standard.object(forKey: "showViewers") as? Bool ?? true {
@@ -137,6 +175,10 @@ final class DirectStreamer: ObservableObject {
 
     let camera = PhoneCameraSource()
     let sink = FrameSink()
+    let soundSink = SoundSink()
+    /// Whether this stream has sound (false if microphone access is off).
+    private var hasSound = false
+    private var soundPieces = 0
     /// Called when a recording or data session has been finished (so the Recordings tab can refresh).
     var onRecordingSaved: (() -> Void)?
 
@@ -166,6 +208,8 @@ final class DirectStreamer: ObservableObject {
 
     init() {
         camera.onFrame = { [sink] image in sink.handle(image) }
+        camera.onAudio = { [soundSink] sample, heardAt in soundSink.handle(sample, heardAt: heardAt) }
+        soundSink.setMuted(!soundOn)
         sink.onPreview = { [weak self] picture in
             DispatchQueue.main.async { self?.viewerImage = UIImage(cgImage: picture) }
         }
@@ -254,10 +298,16 @@ final class DirectStreamer: ObservableObject {
         }
         state = .starting
         detail = "Connecting to Twitch…"
+        // Sound: asks for microphone access the first time. Without it the stream is video only.
+        let noMic = ProcessInfo.processInfo.arguments.contains("-glassguard-no-mic")   // developer A/B check
+        let micAllowed = noMic ? false : await AVCaptureDevice.requestAccess(for: .audio)
+        hasSound = micAllowed
+        if !micAllowed { print("[GlassGuard] audio: microphone access is off: streaming video only") }
         let name = (testMode && selfTestName == nil) ? key + "?bandwidthtest=true" : key
         do {
             try await publisher.connectAndPublish(streamKey: name, width: Int(Self.width), height: Int(Self.height),
-                                                  fps: Self.fps, bitRate: Self.bitRate)
+                                                  fps: Self.fps, bitRate: Self.bitRate,
+                                                  audioSampleRate: micAllowed ? AVAudioSession.sharedInstance().sampleRate : nil)
         } catch {
             // The key is never part of these messages, but scrub it anyway to be safe.
             let text = String(describing: error).replacingOccurrences(of: key, with: "****")
@@ -271,8 +321,8 @@ final class DirectStreamer: ObservableObject {
         }
 
         let stamp = Date()
-        let blurredRecorder = saveCopy ? StreamRecorder(url: RecordingFiles.newFile(kind: "blurred", date: stamp)) : nil
-        let originalRecorder = saveCopy ? StreamRecorder(url: RecordingFiles.newFile(kind: "original", date: stamp)) : nil
+        let blurredRecorder = saveCopy ? StreamRecorder(url: RecordingFiles.newFile(kind: "blurred", date: stamp), withAudio: micAllowed) : nil
+        let originalRecorder = saveCopy ? StreamRecorder(url: RecordingFiles.newFile(kind: "original", date: stamp), withAudio: micAllowed) : nil
         bitRate = Self.bitRate; lastSkipped = 0; calmSeconds = 0
         sink.setMaxQueued(bitRate / 8 / 2)
         _ = delays.take()
@@ -290,7 +340,17 @@ final class DirectStreamer: ObservableObject {
         self.blurredRecorder = blurredRecorder
         self.originalRecorder = originalRecorder
         begin(stream: stream, original: original, publisher: publisher, start: streamStart)
-        print("[GlassGuard] direct: publishing (blurred on the phone)")
+        if micAllowed {
+            let aac = AACEncoder()
+            aac.onPacket = { [weak self, weak publisher, weak aac] packet in
+                guard let config = aac?.config else { return }
+                publisher?.sendAudio(packet, config: config)
+                Task { @MainActor in self?.soundPieces += 1 }
+            }
+            soundSink.set(encoder: aac, recorders: [blurredRecorder, originalRecorder].compactMap { $0 }, start: streamStart)
+            camera.setMicrophone(true)
+        }
+        print("[GlassGuard] direct: publishing (blurred on the phone)\(micAllowed ? (soundOn ? ", with sound" : ", sound muted") : ", no sound")")
     }
 
     // MARK: - Record only (data collection)
@@ -325,7 +385,7 @@ final class DirectStreamer: ObservableObject {
         streamEncoder = stream
         originalEncoder = original
         startTime = start
-        sent = 0; skipped = 0; bytes = 0; keyframes = 0
+        sent = 0; skipped = 0; bytes = 0; keyframes = 0; soundPieces = 0
         flippedDuringSession = false
         sink.blur.resetStats()
         sink.set(stream: stream, original: original, publisher: publisher, start: startTime)
@@ -342,6 +402,9 @@ final class DirectStreamer: ObservableObject {
 
     private func tearDown() {
         sink.set(stream: nil, original: nil, publisher: nil, start: 0)
+        soundSink.set(encoder: nil, recorders: [], start: 0)
+        camera.setMicrophone(false)
+        hasSound = false
         streamEncoder?.invalidate(); streamEncoder = nil
         originalEncoder?.invalidate(); originalEncoder = nil
         publisher?.close(); publisher = nil
@@ -388,6 +451,7 @@ final class DirectStreamer: ObservableObject {
             + (mode != .recordOnly && delay.count > 0 ? " · phone delay \(Int(delay.p50)) ms" : "")
             + (mode != .recordOnly ? " · \(skipped) skipped" : "")
             + (mode != .recordOnly && saveCopy ? " · saving a copy" : "")
+            + (mode == .recordOnly ? "" : !hasSound ? " · no sound (mic access off)" : soundOn ? "" : " · muted")
         if Int(seconds) % 5 == 0 || logDelays {
             let enc = streamEncoder?.takeTimes() ?? (p50: 0, p95: 0)
             let encMode = streamEncoder?.lowLatency == true ? "low-latency" : "normal"
@@ -396,7 +460,8 @@ final class DirectStreamer: ObservableObject {
             let encText = "\(keyframes) keyframes so far (encoder \(Int(enc.p50))/\(Int(enc.p95)) ms, \(encMode)), target \(bitRate / 1000) kbit/s, queued \(queuedKB) KB"
             let blurText = "blur p50 \(Int(b.p50)) ms, p95 \(Int(b.p95)) ms, \(b.frames) frames, \(b.failClosed) fully blurred, "
                 + "faces found in \(b.withFaces), text in \(b.withText), guest shown in \(b.withGuests)"
-            print("[GlassGuard] direct: \(detail) | \(delayText) \(encText) | \(blurText)")
+            let soundText = mode == .recordOnly ? "" : " | sound: \(soundPieces) AAC pieces sent\(soundOn ? "" : " (muted)")"
+            print("[GlassGuard] direct: \(detail) | \(delayText) \(encText) | \(blurText)\(soundText)")
         }
     }
 

@@ -181,6 +181,7 @@
 				INFOPLIST_FILE = "GlassGuard-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = GlassGuard;
 				INFOPLIST_KEY_NSCameraUsageDescription = "GlassGuard streams your camera to your Twitch channel, and saves a copy on this phone only if you turn that on.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "GlassGuard sends your microphone's sound with your Twitch stream, and into saved copies if you turn that on.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "GlassGuard finds your laptop on this Wi-Fi when you stream from the laptop webcam.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -212,6 +213,7 @@
 				INFOPLIST_FILE = "GlassGuard-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = GlassGuard;
 				INFOPLIST_KEY_NSCameraUsageDescription = "GlassGuard streams your camera to your Twitch channel, and saves a copy on this phone only if you turn that on.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "GlassGuard sends your microphone's sound with your Twitch stream, and into saved copies if you turn that on.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "GlassGuard finds your laptop on this Wi-Fi when you stream from the laptop webcam.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;

@@ -68,6 +68,7 @@ I also found the browser was showing old copies of the dashboard files after upd
     - Building names: 18% → 27% (of 263). On the slides it now gets the CIDL sign as well as Humboldt, and leaves the Hours board clear.
     - On the iPhone it takes 5–7 ms per frame (about 20 ms for the old reader).
   - **Limits:** building names are still the weakest (McKeldin and John French missed), and the real street-sign test set is small (61). The old reader + rules filter (`SensitiveText.swift`) is still the fallback when the model files are missing.
+- **Sound (Phone mode):** streams and saved copies now carry the microphone too. The mic joins the camera session only while streaming, its sound is turned into AAC on the phone, and it goes to Twitch on its own RTMP channel and into the MP4s, on the same clock as the video. A **Sound** switch in ⚙︎ mutes it (sends silence). Tested in a private Twitch test: 25.6 s of sound in 25.6 s saved copies, and the frame rate is the same with and without it. Sound isn't filtered, and Record only stays silent.
 - **Record only (data collection):** saves the original video plus `session.json` (date, place, wearer, who appears, consent, device) in the `data/raw/<session>/` layout. It exports as a .zip. Recording can't start without confirming everyone in the shot agreed.
 - **Stream delay:** the phone now adds about 16 ms from camera to network (measured in a private Twitch test).
   - **How:** a keyframe every second (Twitch cuts its low-latency stream at keyframes), Apple's low-latency encoder mode, TCP "no delay", a send queue capped at ~0.5 s (it was ~2.4 s), and a bitrate that drops on a slow network instead of letting a delay build.
@@ -83,6 +84,7 @@ I also found the browser was showing old copies of the dashboard files after upd
 - The glasses source in the iPhone app (Meta Wearables Device Access Toolkit).
 - The team agreeing to update CLAUDE.md's "never store raw frames" for the opt-in recordings.
 - A pairing code so only my phone can connect when using `--lan`.
+- Sound on laptop webcam streams (only Phone mode has it), and listening to the sound on a real live stream.
 - A real Twitch/Kick test stream. Direct publishing also needs `brew install ffmpeg`.
 
 ## Text, plates and screens lead (Riya)

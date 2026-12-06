@@ -57,11 +57,24 @@ final class StreamRecorder {
     let url: URL
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
+    /// Sound track (AAC, compressed by the writer). Only when the microphone is on for this recording.
+    private let withAudio: Bool
+    private var audioInput: AVAssetWriterInput?
+    private var audioDropped = 0
     private let queue = DispatchQueue(label: "glassguard.recorder")
     private var needKeyframe = true   // a file (or a gap) must start on a keyframe to be playable
     private(set) var dropped = 0
 
-    init(url: URL = RecordingFiles.newFile()) { self.url = url }
+    init(url: URL = RecordingFiles.newFile(), withAudio: Bool = false) { self.url = url; self.withAudio = withAudio }
+
+    /// Raw mic sound, already timed in seconds since the recording's clock started (the same clock
+    /// as the video's frame times). Sound from before the first video keyframe is dropped.
+    func appendAudio(_ sample: CMSampleBuffer) {
+        queue.async {
+            guard let audioInput = self.audioInput else { return }
+            if audioInput.isReadyForMoreMediaData { audioInput.append(sample) } else { self.audioDropped += 1 }
+        }
+    }
 
     func append(_ frame: H264Encoder.Frame) {
         let sample = frame.sample
@@ -76,6 +89,13 @@ final class StreamRecorder {
                 input.expectsMediaDataInRealTime = true
                 guard writer.canAdd(input) else { return }
                 writer.add(input)
+                if self.withAudio {
+                    let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000,
+                                                   AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 96_000]
+                    let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
+                    audio.expectsMediaDataInRealTime = true
+                    if writer.canAdd(audio) { writer.add(audio); self.audioInput = audio }
+                }
                 writer.startWriting()
                 writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(sample))
                 self.writer = writer
@@ -101,6 +121,8 @@ final class StreamRecorder {
                 return
             }
             input.markAsFinished()
+            self.audioInput?.markAsFinished()
+            self.input = nil; self.audioInput = nil   // nothing more is appended after this
             writer.finishWriting {
                 let ok = writer.status == .completed
                 print("[GlassGuard] recording: \(ok ? "saved" : "FAILED") \(self.url.lastPathComponent)"
@@ -112,8 +134,10 @@ final class StreamRecorder {
                         let asset = AVURLAsset(url: url)
                         let seconds = (try? await asset.load(.duration).seconds) ?? 0
                         let size = try? await asset.loadTracks(withMediaType: .video).first?.load(.naturalSize)
-                        print(String(format: "[GlassGuard] recording: plays %.1f s, %.0fx%.0f, %d frames skipped",
-                                     seconds, size?.width ?? 0, size?.height ?? 0, self.dropped))
+                        let sound = (try? await asset.loadTracks(withMediaType: .audio).first?.load(.timeRange).duration.seconds) ?? nil
+                        print(String(format: "[GlassGuard] recording: plays %.1f s, %.0fx%.0f, %d frames skipped, ",
+                                     seconds, size?.width ?? 0, size?.height ?? 0, self.dropped)
+                              + (sound.map { String(format: "sound %.1f s (%d pieces skipped)", $0, self.audioDropped) } ?? "no sound"))
                     }
                 }
                 DispatchQueue.main.async { completion(ok ? self.url : nil) }
