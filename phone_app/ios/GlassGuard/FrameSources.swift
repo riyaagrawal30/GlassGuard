@@ -13,6 +13,10 @@
 // - Both capture in 4:3 (1920 x 1440), the camera's full picture. Held upright, the picture is
 //   1440 wide and the middle 16:9 strip is used (1440 x 810, a third wider than a 16:9 mode
 //   gives); held sideways, the full 1920 width is used.
+//
+// Sound: while a stream or a saved copy runs, the microphone joins the same camera session
+// (setMicrophone) and its raw sound goes to onAudio. Off otherwise, so the mic isn't in use (and
+// the orange dot isn't shown) while you're only looking at the preview.
 
 import AVFoundation
 import CoreImage
@@ -25,9 +29,13 @@ protocol FrameSource: AnyObject {
     func stop()
 }
 
-final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSampleBufferDelegate {
+final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSampleBufferDelegate,
+                               AVCaptureAudioDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     var onFrame: ((CIImage) -> Void)?
+    /// Called with the microphone's raw sound and when it was heard (seconds on the
+    /// CACurrentMediaTime clock), on the audio queue. Only while the microphone is on.
+    var onAudio: ((CMSampleBuffer, CFTimeInterval) -> Void)?
 
     static let outputWidth = 1280, outputHeight = 720
 
@@ -48,6 +56,9 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     private var flipAsked: CFTimeInterval = 0   // when the last flip was asked for (timing log)
     private var rotation: AVCaptureDevice.RotationCoordinator?   // keeps the picture level as the phone turns
     private var rotationWatch: NSKeyValueObservation?
+    private let audioQueue = DispatchQueue(label: "glassguard.camera.audio")
+    private let audioOutput = AVCaptureAudioDataOutput()
+    private var micInput: AVCaptureDeviceInput?
 
     /// Ask for camera permission and turn the camera on (for the on-screen preview).
     func prepare(completion: @escaping (Bool) -> Void) {
@@ -103,6 +114,36 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
         }
     }
 
+    /// Microphone on (a stream or recording started) or off. Needs microphone permission
+    /// (asked for by the caller); without it this does nothing and the video carries on silent.
+    func setMicrophone(_ on: Bool, completion: ((Bool) -> Void)? = nil) {
+        sessionQueue.async {
+            defer { let now = self.micInput != nil; DispatchQueue.main.async { completion?(now) } }
+            if on == (self.micInput != nil) { return }
+            self.session.beginConfiguration()
+            defer { self.session.commitConfiguration() }
+            if !on {
+                if let mic = self.micInput { self.session.removeInput(mic) }
+                self.micInput = nil
+                print("[GlassGuard] audio: microphone off")
+                return
+            }
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+                  let device = AVCaptureDevice.default(for: .audio),
+                  let mic = try? AVCaptureDeviceInput(device: device), self.session.canAddInput(mic) else {
+                print("[GlassGuard] audio: no microphone (permission off or not available), video only")
+                return
+            }
+            self.session.addInput(mic)
+            if !self.session.outputs.contains(self.audioOutput) {
+                guard self.session.canAddOutput(self.audioOutput) else { self.session.removeInput(mic); return }
+                self.audioOutput.setSampleBufferDelegate(self, queue: self.audioQueue)
+                self.session.addOutput(self.audioOutput)
+            }
+            self.micInput = mic
+            print("[GlassGuard] audio: microphone on (\(device.localizedName))")
+        }
+    }
 
     private func configure() -> Bool {
         if configured { return true }
@@ -224,6 +265,12 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     // MARK: - Frames from the camera
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === audioOutput {   // sound (audio queue)
+            var heard = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            if let clock = session.synchronizationClock { heard = CMSyncConvertTime(heard, from: clock, to: CMClockGetHostTimeClock()) }
+            onAudio?(sampleBuffer, heard.seconds)
+            return
+        }
         guard let raw = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         if flipAsked > 0 {
             print(String(format: "[GlassGuard] flip timing: first picture from the new camera %.0f ms after the tap",

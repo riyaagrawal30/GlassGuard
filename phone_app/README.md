@@ -30,7 +30,8 @@ Before going live:
 
 ⚙︎ **Stream settings** (top right):
 - **Twitch stream key** (Phone source): from dashboard.twitch.tv → Settings → Stream. It's stored in the iPhone's Keychain, never shown or logged, and only ever sent to Twitch. If no key is saved, Go live opens this sheet first.
-- **Save a copy**, off by default: also saves the stream as a video, deleted after 14 days. See below.
+- **Sound** (Phone source), on by default: the microphone goes to Twitch and into saved copies. Turn it off to send silence instead; it works mid-stream. The first stream asks for microphone access; without it the stream is video only, and the status line says "no sound". **Sound isn't filtered**: names or addresses said out loud are heard. Record only stays silent (those clips are training data for the picture models).
+- **Save a copy**, off by default: also saves the stream as a video (with sound), deleted after 14 days. See below.
 
 The stream goes to `rtmps://live.twitch.tv:443/app`. That's encrypted, so the key isn't sent in the clear, and port 443 gets through campus Wi-Fi that blocks RTMP's usual port 1935.
 
@@ -168,7 +169,7 @@ Each session is one folder, in the layout `data/README.md` asks for:
 ## Recordings tab (for editors)
 
 With **Save a copy** on:
-- **Phone streams** are saved on the phone as two MP4s (H.264): **blurred** (exactly what Twitch got) and **original** (for re-editing).
+- **Phone streams** are saved on the phone as two MP4s (H.264 video + AAC sound): **blurred** (exactly what Twitch got) and **original** (for re-editing).
   - Tap ↓ to save to Photos or Files, AirDrop to a computer, or open in an editing app. Swipe left to delete.
   - The files also show up in the Files app under On My iPhone › GlassGuard.
   - They're kept out of iCloud backups.
@@ -187,6 +188,12 @@ With **Save a copy** on:
   - The saved copy **plays 14.7 s, 720×1280**, with 0 skipped frames.
 - **Laptop webcam source** (simulator → laptop server): the app found the laptop and started its camera, recording and stream, then stopped them all. The laptop saved blurred.mp4 + original.mp4, both H.264.
 - **A network that blocks replies:** the app now gives up after 10 s with "No answer from the server while doing the handshake", instead of waiting forever.
+
+**Sound (Dec 6, iPhone 18 Pro):**
+- **Private Twitch test, 25 s, Save a copy on:** the mic gives 48 kHz mono, sent as AAC stereo 128 kbit/s. 1,167 sound pieces went out (46.9 a second, exactly right for 48 kHz) and Twitch kept the stream. Both saved copies play **25.6 s of video and 25.6 s of sound**, 0 pieces skipped.
+- **Same test without the mic** (`-glassguard-no-mic`): 21–23 fps and 37 ms blur either way, so sound doesn't slow the video.
+- **The exact bytes sent to Twitch**, checked on the Mac: a 440 Hz tone through the same encoder into an FLV file decodes in ffmpeg as AAC-LC 48 kHz stereo at the right pitch and loudness, and the muted part is silent.
+- Not yet listened to on a real live stream (a Private test can't be watched).
 
 **Landscape version (Dec 3, iPhone 18 Pro):**
 - Blur self-test: text found in both a wide and an upright picture after conversion to 1280×720.
@@ -209,10 +216,11 @@ With **Save a copy** on:
 | `HideAndGuests.swift` | The two Hide buttons (People, Text) and the guest face scan (a quick burst of 5 pictures → faceprints), with guests kept in memory only. |
 | `GuestRecognition.swift` | Guest recognition: lines up each face and turns it into a faceprint with SFace (Core ML), then compares it with the guests'. |
 | `SFace.mlpackage` (not in git) | The face-recognition model, made by `ios/tools/make_face_model.py`. |
-| `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. Keeps the delay low: skips frames once ~0.5 s is queued, lowers the bitrate on a slow network, measures the phone delay. |
+| `DirectStreamer.swift` | Phone source: camera → encoder → Twitch, plus the recorder when "Save a copy" is on. `SoundSink` sends the mic's sound to Twitch and the saved copies. Keeps the delay low: skips frames once ~0.5 s is queued, lowers the bitrate on a slow network, measures the phone delay. |
 | `FrameSources.swift` | The phone camera, back or front. `flip()` swaps cameras mid-stream. Every frame leaves as **landscape 1280×720** (16:9), upright, level and not mirrored. **Both cameras** follow how you hold the phone (Apple's RotationCoordinator gives each camera its *own* correct angle; the front camera needs a different one from the back camera). Both capture their **full 4:3 picture (1920×1440)**. Held upright, that's 1440 wide and the middle 16:9 strip is used (a third wider than a 16:9 mode). Held sideways, the full width is used. |
+| `AudioEncoder.swift` | The mic's sound → AAC (the format Twitch and MP4 use), timed on the same clock as the video so they stay in sync. The phone's mono mic goes out as stereo. |
 | `H264Encoder.swift` | The iPhone's hardware video encoder (VideoToolbox): H.264, 30 fps, 2.5 Mbit/s, a keyframe every 2 s. Low-latency mode for the stream, and the bitrate can change mid-stream. |
-| `RTMPPublisher.swift` | A minimal RTMP/RTMPS client, the protocol OBS uses, written on Apple's networking. TCP "no delay" on. |
+| `RTMPPublisher.swift` | A minimal RTMP/RTMPS client, the protocol OBS uses, written on Apple's networking: H.264 video and AAC sound. TCP "no delay" on. |
 | `Recordings.swift` | Saving copies (`StreamRecorder`), the Recordings tab, and the 14-day clean-up. |
 | `LaptopController.swift` | Laptop webcam source: finds the laptop, turns its camera, recording and stream on and off, shows its blurred preview. |
 | `ServerFinder.swift`, `Connections.swift` | Find the laptop on the Wi-Fi (Bonjour), check its certificate fingerprint, and receive its preview. |
@@ -268,3 +276,4 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-midstream-scan` | A **Private** Twitch test on the front camera. After 6 s it scans whoever faces the camera as a guest while streaming, logs for 20 s whether the stream kept going and the guest was shown, then stops |
 | `-glassguard-faceid-check [s]` | Front camera: scans the first face it sees as Guest 1, then for s seconds (default 40) logs every 2 s how many faces were shown vs. blurred and their similarity to the guest. Show it someone else to test a stranger. Nothing is saved; the guest is deleted at the end |
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |
+| `-glassguard-no-mic` | Stream without sound (to compare against a stream with sound) |

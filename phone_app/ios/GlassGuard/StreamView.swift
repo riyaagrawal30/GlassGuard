@@ -12,7 +12,7 @@
 // Guests:   faces scanned before going live are recognized and not blurred (GuestRecognition.swift;
 //           kept in memory only). Everyone else stays blurred.
 // Twitch:   Live (default; asks to confirm) or Private test (Twitch receives it, nobody can watch).
-// The ⚙︎ sheet holds the Twitch stream key and "Save a copy".
+// The ⚙︎ sheet holds the Twitch stream key, "Sound" and "Save a copy".
 
 import SwiftUI
 
@@ -444,7 +444,7 @@ struct StreamView: View {
     //                                                   log for s seconds how often they're recognized
     //   -glassguard-flip-check                          flip the camera 4 times and log how long each takes
     //   -glassguard-ring-demo                           play the guest scan ring without a camera (works in Simulator)
-    //   -glassguard-record   -glassguard-flip-after <s>   -glassguard-stop-after <s>
+    //   -glassguard-record   -glassguard-flip-after <s>   -glassguard-stop-after <s>   -glassguard-no-mic (stream without sound)
 
     private func runDeveloperTestIfAsked() {
         let args = ProcessInfo.processInfo.arguments
@@ -659,7 +659,7 @@ extension StreamView {
     }
 }
 
-/// ⚙︎ sheet: Twitch stream key and "Save a copy".
+/// ⚙︎ sheet: Twitch stream key, "Sound" and "Save a copy".
 struct StreamSettingsSheet: View {
     @EnvironmentObject var direct: DirectStreamer
     @EnvironmentObject var laptop: LaptopController
@@ -687,6 +687,14 @@ struct StreamSettingsSheet: View {
                     } header: { Text("Twitch stream key") } footer: {
                         Text("Find it at dashboard.twitch.tv → Settings → Stream. It's kept in this iPhone's Keychain, never "
                              + "shown or logged, and only sent to Twitch. Anyone with it can stream as you.")
+                    }
+                }
+                if source == .phone {
+                    Section {
+                        Toggle("Sound", isOn: $direct.soundOn)
+                    } footer: {
+                        Text("The microphone goes to Twitch and into saved copies. Turn it off to send silence; you can "
+                             + "switch it mid-stream. Sound isn't filtered: names or addresses said out loud are heard.")
                     }
                 }
                 Section {

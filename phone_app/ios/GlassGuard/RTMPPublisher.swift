@@ -1,4 +1,4 @@
-// A minimal RTMP(S) client that publishes H.264 video. Owner: Aryan.
+// A minimal RTMP(S) client that publishes H.264 video and AAC sound. Owner: Aryan.
 //
 // In plain words: RTMP is the protocol OBS uses to send video to Twitch and Kick. This file
 // speaks just enough of it to publish a stream, using Apple's own networking (no extra library):
@@ -8,6 +8,7 @@
 //      with the stream key, and wait for the server to answer NetStream.Publish.Start.
 //   4. Video: send the decoder setup (SPS/PPS) once, then every compressed frame, each cut
 //      into chunks of up to 4096 bytes.
+//   5. Sound: send the AAC setup (2 bytes) once, then every AAC frame, on its own channel.
 // Commands are encoded in AMF0, a small binary format (numbers, strings, objects).
 // The stream key is never printed: errors are reported without it.
 
@@ -78,7 +79,8 @@ final class RTMPPublisher {
 
     // MARK: - Connect and publish
 
-    func connectAndPublish(streamKey: String, width: Int, height: Int, fps: Int, bitRate: Int) async throws {
+    func connectAndPublish(streamKey: String, width: Int, height: Int, fps: Int, bitRate: Int,
+                           audioSampleRate: Double? = nil) async throws {
         secret = streamKey.components(separatedBy: "?").first ?? streamKey
         log("connecting to \(target)")
         try await waitUntilReady()
@@ -117,9 +119,14 @@ final class RTMPPublisher {
         }
 
         // Tell the server what is coming.
-        let meta = AMF0.ECMAArray([("width", Double(width)), ("height", Double(height)), ("framerate", Double(fps)),
-                                   ("videodatarate", Double(bitRate / 1000)), ("videocodecid", 7.0),
-                                   ("encoder", "GlassGuard iPhone")])
+        var fields: [(String, Any?)] = [("width", Double(width)), ("height", Double(height)), ("framerate", Double(fps)),
+                                        ("videodatarate", Double(bitRate / 1000)), ("videocodecid", 7.0)]
+        if let audioSampleRate {   // AAC (codec 10), 16-bit stereo
+            fields += [("audiodatarate", Double(AACEncoder.bitRate / 1000)), ("audiosamplerate", audioSampleRate),
+                       ("audiosamplesize", 16.0), ("stereo", true), ("audiocodecid", 10.0)]
+        }
+        fields.append(("encoder", "GlassGuard iPhone"))
+        let meta = AMF0.ECMAArray(fields)
         writeMessage(csid: 5, type: 18, streamID: streamID, timestamp: 0,
                      payload: AMF0.encode(["@setDataFrame", "onMetaData", meta]))
 
@@ -142,6 +149,21 @@ final class RTMPPublisher {
         guard sentHeaderFor != nil else { return }   // can't send frames before the setup
         let tag = Data([frame.isKeyframe ? 0x17 : 0x27, 1, 0, 0, 0])   // H.264, frame type, "NAL units", no reordering
         writeMessage(csid: 6, type: 9, streamID: streamID, timestamp: frame.timestampMs, payload: tag + frame.data, onSent: onSent)
+    }
+
+    // MARK: - Sound
+
+    private var sentAudioHeader = false   // only touched on the audio queue
+
+    /// One AAC frame. The first call also sends the AAC setup (`config`, 2 bytes) so players can decode.
+    func sendAudio(_ packet: AACEncoder.Packet, config: Data) {
+        guard streamID != 0 else { return }
+        if !sentAudioHeader {
+            writeMessage(csid: 7, type: 8, streamID: streamID, timestamp: packet.timestampMs,
+                         payload: Data([0xAF, 0]) + config)   // AAC, 44 kHz flag, 16-bit, stereo; "setup"
+            sentAudioHeader = true
+        }
+        writeMessage(csid: 7, type: 8, streamID: streamID, timestamp: packet.timestampMs, payload: Data([0xAF, 1]) + packet.data)
     }
 
     func close() {
