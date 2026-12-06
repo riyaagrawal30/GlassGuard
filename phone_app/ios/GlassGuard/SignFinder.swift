@@ -95,7 +95,10 @@ final class SignFinder {
         guard !crop.isNull, crop.width >= 4, crop.height >= 4 else { return ("too small", 0) }
         let request = VNCoreMLRequest(model: checker)
         request.imageCropAndScaleOption = .centerCrop   // same as the checker's testing in train.py
-        try VNImageRequestHandler(ciImage: image.cropped(to: crop), orientation: .up).perform([request])
+        // Move the cut-out to (0, 0): Vision reads a CIImage from its origin, so a cut-out left at its
+        // place in the frame came through as mostly empty, and the checker said "other" to everything.
+        let cutOut = image.cropped(to: crop).transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+        try VNImageRequestHandler(ciImage: cutOut, orientation: .up).perform([request])
         guard let top = (request.results as? [VNClassificationObservation])?.first else { return ("none", 0) }
         return (top.identifier, top.confidence)
     }

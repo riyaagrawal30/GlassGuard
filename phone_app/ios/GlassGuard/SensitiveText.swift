@@ -51,6 +51,35 @@ enum SensitiveText {
         return kinds
     }
 
+    /// Building names and the rest of their sign, for the careful reader's second opinion (with the
+    /// trained sign model, only building names are taken from reading). A building-name line also
+    /// pulls in the plain word lines stacked right above or below it on the same sign, because the
+    /// name is often on the line without the building word: "JOHN FRENCH VC" over "MEMORIAL
+    /// LIBRARY". Lines with digits, dots, colons or slashes (hours, phone numbers, web addresses)
+    /// are never pulled in, so an hours board under a name stays clear.
+    static func buildingNameLines(_ lines: [Line]) -> [Int] {
+        let kinds = classify(lines: lines)
+        func plain(_ text: String) -> Bool { !text.contains { $0.isNumber || ".:/@".contains($0) } }
+        var chosen = Set(lines.indices.filter { kinds[$0] == .buildingName })
+        var toVisit = chosen.filter { plain(lines[$0].text) }
+        while let i = toVisit.popFirst() {
+            for j in lines.indices where !chosen.contains(j) && plain(lines[j].text) && stacked(lines[i].box, lines[j].box) {
+                chosen.insert(j)
+                toVisit.insert(j)
+            }
+        }
+        return chosen.sorted()
+    }
+
+    /// Two lines of one sign, one above the other: similar height, lined up, a small gap.
+    static func stacked(_ a: CGRect, _ b: CGRect) -> Bool {
+        let small = min(a.height, b.height), big = max(a.height, b.height)
+        guard small > 0, big <= small * 1.8 else { return false }
+        let sharedWidth = min(a.maxX, b.maxX) - max(a.minX, b.minX)
+        let gap = max(a.minY, b.minY) - min(a.maxY, b.maxY)
+        return sharedWidth >= min(a.width, b.width) * 0.5 && gap <= big
+    }
+
     /// Two boxes on the same row of a sign: similar height, side by side, a small gap.
     static func sameRow(_ a: CGRect, _ b: CGRect) -> Bool {
         let small = min(a.height, b.height), big = max(a.height, b.height)
@@ -84,7 +113,7 @@ enum SensitiveText {
     static let localPlaces: Set<String> = ["MCKELDIN", "HORNBAKE", "IRIBE", "EPPLEY", "TESTUDO"]
     /// Lines that look like a street or plate but are ordinary signs everywhere.
     static let everywhereSigns: Set<String> = ["ONE WAY", "WRONG WAY", "NO WAY", "THIS WAY", "THAT WAY", "STOP",
-                                                "EXIT ONLY", "DO NOT ENTER"]
+                                                "EXIT ONLY", "DO NOT ENTER", "SCHOOL BUS"]
 
     /// The kind of one line of recognized text.
     static func classify(_ line: String) -> TextKind {

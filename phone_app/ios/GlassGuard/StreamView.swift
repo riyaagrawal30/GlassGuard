@@ -444,6 +444,8 @@ struct StreamView: View {
     //                                                   log for s seconds how often they're recognized
     //   -glassguard-flip-check                          flip the camera 4 times and log how long each takes
     //   -glassguard-ring-demo                           play the guest scan ring without a camera (works in Simulator)
+    //   -glassguard-follow-check <file in Documents> <x> <y> <w> <h>   play a picture as a moving clip through the
+    //                                                   live blur and log how often the sign at x,y,w,h is blurred
     //   -glassguard-record   -glassguard-flip-after <s>   -glassguard-stop-after <s>   -glassguard-no-mic (stream without sound)
 
     private func runDeveloperTestIfAsked() {
@@ -456,6 +458,12 @@ struct StreamView: View {
         let flipAfter = value("-glassguard-flip-after").flatMap(Double.init)
         let stopAfter = value("-glassguard-stop-after").flatMap(Double.init)
 
+        if let i = args.firstIndex(of: "-glassguard-follow-check"), args.count > i + 5 {
+            let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent(args[i + 1])
+            let n = args[(i + 2)...(i + 5)].compactMap { Double($0) }
+            if n.count == 4 { direct.runFollowCheck(path: file.path, sign: CGRect(x: n[0], y: n[1], width: n[2], height: n[3])) }
+            return
+        }
         if args.contains("-glassguard-ring-demo") {
             // Play the scan ring without a camera (for checking the animation, also in Simulator).
             Task {
