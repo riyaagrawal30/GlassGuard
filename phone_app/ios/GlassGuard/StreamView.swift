@@ -38,6 +38,7 @@ struct StreamView: View {
     @EnvironmentObject var guests: GuestsStore
     @AppStorage("streamSource") private var source: StreamSource = .phone
     @State private var showSettings = false
+    @State private var showVideoImport = false
     /// Scanning a guest: the preview shows the phone camera with a face guide, and the scan
     /// controls replace the usual ones. (One camera view only: see GuestScanPanel.)
     @State private var scanning = false
@@ -72,6 +73,10 @@ struct StreamView: View {
                     ForEach(StreamSource.allCases) { option in
                         Text(option == .phone ? "iPhone camera" : option.rawValue).tag(option)
                     }
+                }
+                Divider()
+                Button { showVideoImport = true } label: {
+                    Label("Import video", systemImage: "film")
                 }
             } label: {
                 HStack {
@@ -120,6 +125,7 @@ struct StreamView: View {
         .background(GlassGuardPalette.background.ignoresSafeArea())
         .onAppear { switchTo(source); runDeveloperTestIfAsked() }
         .onChange(of: source) { _, new in switchTo(new) }
+        .sheet(isPresented: $showVideoImport) { VideoImportSheet() }
         .sheet(isPresented: $showSettings) { StreamSettingsSheet(source: source) }
         .sheet(isPresented: $askSessionLog) {
             SessionLogSheet { place, wearer, people, notes in

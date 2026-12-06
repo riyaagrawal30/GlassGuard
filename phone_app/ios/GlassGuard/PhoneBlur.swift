@@ -44,6 +44,11 @@ final class PhoneBlurPipeline {
 
     /// A frame whose detection takes longer than this is fully blurred (like the laptop's budget).
     let budgetMs = 150.0
+    private let offline: Bool
+
+    init(offline: Bool = false) {
+        self.offline = offline
+    }
     /// How long a box keeps being blurred after it was last detected.
     let holdSeconds = 0.5
     /// Extra margin around boxes: Vision's face box covers only the inner face (not hair, ears, chin).
@@ -92,8 +97,10 @@ final class PhoneBlurPipeline {
     private(set) var frames = 0
     private(set) var failClosed = 0
 
-    func process(_ pixels: CVPixelBuffer) -> Output? {
+    func process(_ pixels: CVPixelBuffer, presentationTime: TimeInterval? = nil) -> Output? {
         let start = CACurrentMediaTime()
+        // Video composition can request frames out of order.
+        if offline { held.removeAll() }
         let image = CIImage(cvPixelBuffer: pixels)
         let extent = image.extent
         var found: [Region] = []
@@ -114,7 +121,7 @@ final class PhoneBlurPipeline {
         // Read the text (not just find it), so only plates, street signs and building names are blurred.
         // "Fast" reading keeps up with 30 fps; corrections are off because plates aren't words.
         let text = VNRecognizeTextRequest()
-        text.recognitionLevel = .fast
+        text.recognitionLevel = offline ? .accurate : .fast
         text.usesLanguageCorrection = false
         text.minimumTextHeight = 0.012   // small, far-away plates and signs too
         // With the trained sign model, it runs instead of the text reader.
@@ -136,7 +143,7 @@ final class PhoneBlurPipeline {
                 }
                 var faceResults = hideFaces ? ((recognize ? faceMarks.results : faceRects.results) ?? []) : []
                 if recognize {
-                    let (shown, rest) = matchGuests(faceResults, guests: guests, image: image, now: start)
+                    let (shown, rest) = matchGuests(faceResults, guests: guests, image: image, now: presentationTime ?? start)
                     guestBoxes = rects(shown, margin: faceMargin)   // same margin as held face boxes, to compare them
                     faceResults = rest
                 }
@@ -155,9 +162,9 @@ final class PhoneBlurPipeline {
                 if hideFaces {
                     // Prefer the full-frame observations, which also carry guest identity.
                     let tileStart = CACurrentMediaTime()
-                    for _ in 0..<2 {
+                    for _ in 0..<(offline ? 6 : 2) {
                         // Leave time for rendering and avoid a second crop on slow frames.
-                        guard (CACurrentMediaTime() - start) * 1000 < budgetMs / 2 else { break }
+                        guard offline || (CACurrentMediaTime() - start) * 1000 < budgetMs / 2 else { break }
                         let candidates = try detectFacesInNextTile(image)
                         for candidate in candidates {
                             if !faceBoxes.contains(where: { Self.overlap($0, candidate) > 0.5 }),
@@ -177,10 +184,11 @@ final class PhoneBlurPipeline {
             } catch {
                 status = "error"
                 guestBoxes = []
+                if offline { lastMatches = [] }
                 if !loggedError { loggedError = true; print("[GlassGuard] blur: detector error: \(error)") }
             }
         }
-        if (CACurrentMediaTime() - start) * 1000 > budgetMs { status = "late" }
+        if !offline && (CACurrentMediaTime() - start) * 1000 > budgetMs { status = "late" }
 
         // Hold each box for half a second after it was last seen (forget them if the picture changes size).
         let now = CACurrentMediaTime()
@@ -308,6 +316,7 @@ final class PhoneBlurPipeline {
 
         guard let plates = PlateDetector.shared.plates(in: image) else { throw DetectorFailed() }
         boxes += plates.map { pad($0, textMargin) }
+        if offline { return boxes }
 
         lock.lock()
         if careful.size == extent.size && careful.until >= now { boxes += careful.boxes }
@@ -366,7 +375,9 @@ final class PhoneBlurPipeline {
     /// lookalike stays blurred). At most the 4 biggest faces are checked; the rest are blurred.
     private func matchGuests(_ faces: [VNFaceObservation], guests: [GuestPrint], image: CIImage,
                              now: CFTimeInterval) -> (show: [VNFaceObservation], blur: [VNFaceObservation]) {
-        if now - lastMatchTime > 0.4 { lastMatches = [] }   // too long ago to count as the previous frame
+        // A repeated or out-of-order export frame cannot confirm a guest match.
+        let elapsed = now - lastMatchTime
+        if !(elapsed > 0 && elapsed <= 0.4) { lastMatches = [] }
         var show: [VNFaceObservation] = [], blur: [VNFaceObservation] = [], matches: [(box: CGRect, number: Int)] = []
         let biggest = Set(faces.sorted { $0.boundingBox.width > $1.boundingBox.width }.prefix(4).map(\.uuid))
         for face in faces {
