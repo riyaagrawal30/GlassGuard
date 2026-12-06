@@ -18,8 +18,11 @@ import Vision
 final class SignFinder {
     static let shared = SignFinder()
 
-    /// The detector's lowest score to count a box (low on purpose: missing a sign is worse).
-    static let minScore: Float = 0.25
+    /// The detector's lowest score to count a box, per kind (low on purpose: missing a sign is
+    /// worse). Street and building signs are harder to be sure of than plates, so their bar is lower;
+    /// the numbers come from scoring the test photos (see the README).
+    static let minScore: [String: Float] = ["plate": 0.25, "street_sign": 0.20, "building_sign": 0.20]
+    static var lowestScore: Float { minScore.values.min() ?? 0.25 }
     /// The checker must be at least this sure a box is "other" to leave it clear.
     static let otherVeto: Float = 0.60
     /// At most this many boxes are checked per frame (biggest first); the rest are blurred unchecked.
@@ -46,6 +49,10 @@ final class SignFinder {
                 .flatMap { try? VNCoreMLModel(for: $0) }
         }
         detector = load("SignDetector")
+        // The model's own overlap removal drops boxes under 0.25 unless told otherwise.
+        detector?.featureProvider = try? MLDictionaryFeatureProvider(dictionary: [
+            "confidenceThreshold": MLFeatureValue(double: Double(Self.lowestScore)),
+            "iouThreshold": MLFeatureValue(double: 0.5)])
         checker = load("SignChecker")
         print("[GlassGuard] signs: " + (detector == nil
             ? "trained sign model missing from this build (tools/sign_model/train.py): Text falls back to reading text"
@@ -64,7 +71,7 @@ final class SignFinder {
     func signs(from request: VNCoreMLRequest, image: CIImage) throws -> [Found] {
         let extent = image.extent
         let observations = (request.results as? [VNRecognizedObjectObservation] ?? [])
-            .filter { $0.confidence >= Self.minScore }
+            .filter { $0.confidence >= Self.minScore[$0.labels.first?.identifier ?? "", default: Self.lowestScore] }
             .sorted { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
         var found: [Found] = []
         for (n, o) in observations.enumerated() {

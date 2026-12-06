@@ -10,6 +10,12 @@ around objects. This script picks about 6,000 of its photos and downloads them, 
 Rotated photos are skipped (their boxes would need turning too). Nothing here is a stream frame.
 
     .venv-signs/bin/python phone_app/ios/tools/sign_model/build_dataset.py
+    .venv-signs/bin/python phone_app/ios/tools/sign_model/build_dataset.py --more   # round 3
+
+--more keeps every photo already in manifest.json (same order, so steps 2-3 only do the new ones)
+and adds all the other usable photos in the validation and test lists, plus, if they're there, the
+plate photos of Open Images' big training list (openimages/train-plate-*.csv, cut from the 2.3 GB
+label file while it downloads, so only the plate rows are kept on disk; see the README).
 """
 
 import concurrent.futures as cf
@@ -18,6 +24,7 @@ import io
 import json
 import pathlib
 import random
+import sys
 
 import requests
 from PIL import Image
@@ -37,14 +44,18 @@ HOW_MANY = {"plate": 1200, "street": 4300, "negative": 500}
 
 
 def main():
+    more = "--more" in sys.argv
+    subsets = ["validation", "test"]
+    if more and (OI / "train-plate-bbox.csv").exists():
+        subsets.append("train-plate")   # the big list's plate photos only
     images = {}   # id -> (subset, rotation, licence, author)
-    for subset in ("validation", "test"):
+    for subset in subsets:
         with open(OI / f"{subset}-images.csv", newline="") as f:
             for row in csv.DictReader(f):
-                images[row["ImageID"]] = (subset, row["Rotation"], row["License"], row["Author"])
+                images[row["ImageID"]] = (subset.replace("-plate", ""), row["Rotation"], row["License"], row["Author"])
 
     labels, plates = {}, {}   # id -> set of classes, id -> plate boxes (x1, y1, x2, y2 in 0-1)
-    for subset in ("validation", "test"):
+    for subset in subsets:
         with open(OI / f"{subset}-bbox.csv", newline="") as f:
             for row in csv.DictReader(f):
                 i, c = row["ImageID"], row["LabelName"]
@@ -63,6 +74,8 @@ def main():
     negatives = [i for i in labels if labels[i] & NEGATIVE.keys() and PLATE not in labels[i]
                  and not labels[i] & STREET.keys() and usable(i)]
     random.shuffle(with_plates); random.shuffle(negatives)
+    if more:   # everything usable, the first round's photos first (they're already downloaded)
+        HOW_MANY.update(plate=len(with_plates), street=len(streets), negative=len(negatives))
     chosen = ([(i, "plate") for i in with_plates[:HOW_MANY["plate"]]]
               + [(i, "street") for i in streets[:HOW_MANY["street"]]]
               + [(i, "negative") for i in negatives[:HOW_MANY["negative"]]])
@@ -96,8 +109,12 @@ def main():
             if n % 250 == 0:
                 print(f"  {n}/{len(chosen)} downloaded")
 
-    manifest = [{"id": i, "group": g, "plates": plates.get(i, []),
+    manifest = [{"id": i, "group": g, "plates": plates.get(i, []), "subset": images[i][0],
                  "licence": images[i][2], "author": images[i][3]} for i, g in done]
+    if more:   # the first round's photos keep their place at the front; new ones go after
+        old = json.loads((OUT / "manifest.json").read_text())
+        have = {m["id"] for m in old}
+        manifest = old + [m for m in manifest if m["id"] not in have]
     (OUT / "manifest.json").write_text(json.dumps(manifest))
     print(f"saved {len(done)} photos to {OUT / 'images'}, list in manifest.json")
 

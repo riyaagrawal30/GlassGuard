@@ -32,13 +32,16 @@ final class FaceRecognizer {
     /// Same person if the faceprints' similarity is at least this. OpenCV suggests 0.363 for
     /// SFace; we ask for more, because letting a stranger through is worse than blurring a guest.
     /// Measured on an iPhone 18 Pro (Dec 3): the scanned guest scored 0.58-0.99, a different
-    /// person's face 0.03-0.38 (about 960 frames, never shown). 0.50 leaves room on both sides.
-    static let threshold: Float = 0.50
+    /// person's face 0.03-0.38 (about 960 frames, never shown).
+    /// Then on LFW (13,233 public test photos, tools/face_check/), with a 5-picture scan: at 0.55
+    /// no stranger got through out of 124,241 tries and 99.0% of the guest's other photos stayed
+    /// clear (at 0.50: 2 strangers got through). In a stream the phone also needs two frames in a row.
+    static let threshold: Float = 0.55
     /// Faces narrower than this (in the 1280 x 720 frame) are too small to recognize: blurred.
     static let minFaceWidth: CGFloat = 40
     // Require a stronger match when the face has fewer pixels to compare.
     static func matchThreshold(faceWidth: CGFloat) -> Float {
-        faceWidth < 48 ? 0.60 : threshold
+        faceWidth < 48 ? threshold + 0.10 : threshold
     }
 
     private let model: MLModel?
