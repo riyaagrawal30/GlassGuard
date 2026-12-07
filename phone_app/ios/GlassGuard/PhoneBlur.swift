@@ -100,15 +100,43 @@ final class PhoneBlurPipeline {
 
     func process(_ pixels: CVPixelBuffer, presentationTime: TimeInterval? = nil) -> Output? {
         let start = CACurrentMediaTime()
-        // An imported video runs on its own clock (the frame's time in the video), so held and followed
-        // boxes last as long as they do live, however fast the export goes. Frames come in order; if
-        // one doesn't, or time jumps, everything is forgotten and starts again from that frame.
-        let clock = offline ? (presentationTime ?? 0) : start
-        if offline {
-            if !followTextOn || !(clock > lastClock && clock - lastClock <= 0.5) { forgetTimeline() }
-            lastClock = clock
-        }
         let image = CIImage(cvPixelBuffer: pixels)
+        let extent = image.extent
+        let (found, guestBoxes, detected) = detect(pixels, image: image, start: start, time: presentationTime ?? start)
+        var status = detected
+        if !offline && (CACurrentMediaTime() - start) * 1000 > budgetMs { status = "late" }
+
+        // Hold each box for half a second after it was last seen (forget them if the picture changes size).
+        let now = CACurrentMediaTime()
+        if extent.size != heldFrameSize { held = []; heldFrameSize = extent.size }
+        held.removeAll { $0.until < now }
+        // A new detection replaces the held box it overlaps (same face or sign seen again), so each
+        // thing is held once instead of piling up a copy per frame.
+        for region in found {
+            held.removeAll { $0.region.isFace == region.isFace && Self.overlap($0.region.box, region.box) > 0.3 }
+        }
+        // Clear older blur boxes for confirmed guests before adding this frame's
+        // detections, so a nearby face explicitly marked for blur keeps its box.
+        for box in guestBoxes {
+            held.removeAll { $0.region.isFace && matchesGuestBox(box, $0.region.box) }
+        }
+        held.append(contentsOf: found.map { (region: $0, until: now + holdSeconds) })
+        let boxes = held.map(\.region)
+
+        let blurStart = CACurrentMediaTime()
+        let safe = status == "ok" ? blurBoxes(image, boxes) : blurAll(image)
+        guard let buffer = render(safe, size: extent.size) else { return nil }
+        stage("blur + draw", since: blurStart)
+        let ms = (CACurrentMediaTime() - start) * 1000
+        record(ms: ms, failed: status != "ok")
+        return Output(buffer: buffer, image: safe, status: status, found: found.count, boxes: boxes.count,
+                      guestsShown: status == "ok" ? guestBoxes.count : 0, ms: ms)
+    }
+
+    /// One frame's detections (with margins): the faces and text to blur, the guests to leave clear,
+    /// and "ok", or "error" when a detector failed (the whole frame is then blurred).
+    private func detect(_ pixels: CVPixelBuffer, image: CIImage, start: CFTimeInterval,
+                        time: TimeInterval) -> (found: [Region], guests: [CGRect], status: String) {
         let extent = image.extent
         var found: [Region] = []
         var status = "ok"
@@ -150,7 +178,7 @@ final class PhoneBlurPipeline {
                 }
                 var faceResults = hideFaces ? ((recognize ? faceMarks.results : faceRects.results) ?? []) : []
                 if recognize {
-                    let (shown, rest) = matchGuests(faceResults, guests: guests, image: image, now: presentationTime ?? start)
+                    let (shown, rest) = matchGuests(faceResults, guests: guests, image: image, now: time)
                     guestBoxes = rects(shown, margin: faceMargin)   // same margin as held face boxes, to compare them
                     faceResults = rest
                 }
@@ -159,10 +187,10 @@ final class PhoneBlurPipeline {
                 if hideText {
                     let t = CACurrentMediaTime()
                     if let signs {
-                        textBoxes = try signBoxes(signs, pixels: pixels, image: image, now: clock)
+                        textBoxes = try signBoxes(signs, pixels: pixels, image: image, now: start)
                         stage("sign checker", since: t)
                     } else {
-                        textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: clock)
+                        textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
                         stage("plates + rules", since: t)
                     }
                 }
@@ -195,36 +223,24 @@ final class PhoneBlurPipeline {
                 if !loggedError { loggedError = true; print("[GlassGuard] blur: detector error: \(error)") }
             }
         }
-        if !offline && (CACurrentMediaTime() - start) * 1000 > budgetMs { status = "late" }
-
-        // Hold each box for half a second after it was last seen (forget them if the picture changes size).
-        let now = offline ? clock : CACurrentMediaTime()
-        if extent.size != heldFrameSize { held = []; heldFrameSize = extent.size }
-        held.removeAll { $0.until < now }
-        // A new detection replaces the held box it overlaps (same face or sign seen again), so each
-        // thing is held once instead of piling up a copy per frame.
-        for region in found {
-            held.removeAll { $0.region.isFace == region.isFace && Self.overlap($0.region.box, region.box) > 0.3 }
-        }
-        // Clear older blur boxes for confirmed guests before adding this frame's
-        // detections, so a nearby face explicitly marked for blur keeps its box.
-        for box in guestBoxes {
-            held.removeAll { $0.region.isFace && matchesGuestBox(box, $0.region.box) }
-        }
-        held.append(contentsOf: found.map { (region: $0, until: now + holdSeconds) })
-        let boxes = held.map(\.region)
-
-        let blurStart = CACurrentMediaTime()
-        let safe = status == "ok" ? blurBoxes(image, boxes) : blurAll(image)
-        guard let buffer = render(safe, size: extent.size) else { return nil }
-        stage("blur + draw", since: blurStart)
-        let ms = (CACurrentMediaTime() - start) * 1000
-        record(ms: ms, failed: status != "ok")
-        return Output(buffer: buffer, image: safe, status: status, found: found.count, boxes: boxes.count,
-                      guestsShown: status == "ok" ? guestBoxes.count : 0, ms: ms)
+        return (found, guestBoxes, status)
     }
 
-    private func matchesGuestBox(_ guest: CGRect, _ candidate: CGRect) -> Bool {
+    /// For an imported video (ImportBlur.swift): one frame's detections at `time` (seconds into the
+    /// video), with nothing held or followed: the import joins the frames up itself, looking both ways.
+    func findings(_ pixels: CVPixelBuffer, time: TimeInterval) -> ImportBlur.Frame {
+        let image = CIImage(cvPixelBuffer: pixels)
+        let (found, guests, status) = detect(pixels, image: image, start: CACurrentMediaTime(), time: time)
+        return ImportBlur.Frame(time: time, size: image.extent.size, faces: found.filter(\.isFace).map(\.box),
+                                text: found.filter { !$0.isFace }.map(\.box), guests: guests, failed: status != "ok")
+    }
+
+    /// An imported frame (at the origin) with these boxes blurred, or all of it when `failed`.
+    func blurred(_ image: CIImage, faces: [CGRect], text: [CGRect], failed: Bool) -> CIImage {
+        failed ? blurAll(image) : blurBoxes(image, faces.map { ($0, true) } + text.map { ($0, false) })
+    }
+
+    func matchesGuestBox(_ guest: CGRect, _ candidate: CGRect) -> Bool {
         // Compare the face itself, excluding the margin added for rendering.
         // A small background face can sit inside a nearby guest's padded box.
         let marginFraction = faceMargin / (1 + 2 * faceMargin)
@@ -281,18 +297,11 @@ final class PhoneBlurPipeline {
         let detected = (found.filter(\.blur).map(\.box) + plates)
             .map { $0.insetBy(dx: -$0.width * textMargin, dy: -$0.height * textMargin) }
         // Building names read by the careful reader: every 0.6 s alongside; in an imported video, on
-        // every frame (there's time). Then both are followed the same way (steady boxes).
+        // every frame (there's time). An import's boxes are joined up across frames by ImportBlur.swift,
+        // not followed here.
         let size = image.extent.size
         if offline {
-            let (names, lines) = carefulQueue.sync { carefulBoxes(pixels, size: size, buildingNamesOnly: true) }
-            if !followTextOn { return detected + names }   // the old way: each frame on its own
-            lock.lock()
-            careful = (names, now + carefulHold, size, lines, careful.stamp + 1)
-            let reading = careful
-            carefulReadings += 1
-            if !names.isEmpty { carefulReadingsWithNames += 1 }
-            lock.unlock()
-            return followText(pixels, size: size, detected: detected, reading: reading, now: now)
+            return detected + carefulQueue.sync { carefulBoxes(pixels, size: size, buildingNamesOnly: true).boxes }
         }
         lock.lock()
         let reading = careful
@@ -307,6 +316,7 @@ final class PhoneBlurPipeline {
     }
 
     struct DetectorFailed: Error {}
+
     // MARK: - Steady text boxes: two sightings to start, then followed
 
     /// A plate, sign or building name being blurred, followed from frame to frame by Vision's object
@@ -339,17 +349,9 @@ final class PhoneBlurPipeline {
     /// shimmer, motion). The tracker drops a box sooner if its sign leaves the picture.
     let modelBoxLasts: CFTimeInterval = 1.0, readNameLasts: CFTimeInterval = 8
     let maxFollowed = 8
-    /// Off only in the developer follow check, to compare with the old behaviour (for an imported
-    /// video: every frame on its own, nothing held or followed).
+    /// Off only in the developer follow check, to compare with the old behaviour.
     var followTextOn = true
-    /// An imported video's clock at the previous frame.
-    private var lastClock: CFTimeInterval = -1
-    /// Forgets every held and followed box (an imported video jumped, or ran backwards).
-    private func forgetTimeline() {
-        held.removeAll()
-        retiring += followed.map(\.request)
-        followed = []; sightings = []
-    }
+
     /// Developer follow check: careful readings so far, and how many found a building name.
     private(set) var carefulReadings = 0, carefulReadingsWithNames = 0
     /// Developer follow check: where the followed boxes are now, and boxes seen only once (not blurred).

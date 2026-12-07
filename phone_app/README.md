@@ -82,7 +82,7 @@ The Text button blurs only license plates, street-name signs and building names.
 2. **Check (image classification):** `SignChecker` (YOLOv8 nano classifier, fine-tuned by us) looks at each box close up and says plate, street sign, building sign or **other**. A box is left clear only if the checker is at least 60% sure it's "other" (a stop sign, a poster, a shirt...). When in doubt, blur.
 3. **Plates, second opinion:** the pretrained YOLOv8 plate model (`PlateDetector.swift`, the same as the laptop's `detectors/plates.py`) also boxes every plate. It's better at plates than our model, especially close up.
 4. **Building names, second opinion:** Apple's careful text reader (`.accurate`, on the CPU, every 0.6 s, on its own thread) reads the frame, and `SensitiveText.buildingNameLines` keeps only building names ("…LIBRARY", "…HALL", local places), plus the plain word lines stacked right above or below them on the same sign ("JOHN FRENCH VC" over "MEMORIAL LIBRARY"). Lines with digits, dots, colons or slashes (hours, phone numbers) are never pulled in. It catches lettering the sign model doesn't know, like white letters on a library's glass door. Its boxes last 1 s, then stay blurred while seen.
-5. **Steady boxes:** a new plate, sign or name box is blurred only from its **second sighting** (within 0.3 s), so a box the models find in a single frame never flashes up; a real sign starts one frame (~33 ms) later. From then on it's **followed** frame to frame with Apple's object tracker (like a moving face), so it stays on the sign between detections instead of flickering. A detection on it puts it back exactly in place. It's dropped when it isn't seen again for 1 s (8 s for names the careful reader found, since readings often miss), or when the tracker has lost it for 1 s. Names the reader found stay in place even if the tracker loses them. **Imported videos** (Import video, for Meta glasses clips) get the same steady boxes and 0.5 s hold, timed by the video's own clock, and the careful reader checks every frame there.
+5. **Steady boxes:** a new plate, sign or name box is blurred only from its **second sighting** (within 0.3 s), so a box the models find in a single frame never flashes up; a real sign starts one frame (~33 ms) later. From then on it's **followed** frame to frame with Apple's object tracker (like a moving face), so it stays on the sign between detections instead of flickering. A detection on it puts it back exactly in place. It's dropped when it isn't seen again for 1 s (8 s for names the careful reader found, since readings often miss), or when the tracker has lost it for 1 s. Names the reader found stay in place even if the tracker loses them. **Imported videos** are done differently: see "Import video" below.
 6. **Stays blurred:** each box is held for 0.5 s. If a model fails, the whole frame is blurred (fail closed).
 
 Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without the sign model files, the app falls back to the older reader + rules filter (`SensitiveText.swift`).
@@ -112,7 +112,7 @@ Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without th
 - **Bug found (Dec 6), now fixed:** on the phone, the checker was handed each box's cut-out still at its place in the frame, and Vision read that as a mostly empty picture. So it said "other" (82% sure) to nearly every sign and vetoed it. On the slides only Walnut St and the plates were blurred on the phone, while the Python test (`home_test.py`) passed. This bug was there since the checker was added, so the slide results below were true for the models but not for the phone until now. The cut-out is now moved to (0, 0) first (`SignFinder.swift`).
 - **`phone_home_test.swift`** now runs the phone's own `SignFinder.swift` and model files on the slides on the Mac, framed like the camera, so this can't slip through again. With the fix it matches the Python test.
 - **Steady boxes (Dec 6), checked with `-glassguard-follow-check`:** slide 9 played as a 10 s hand-held-looking clip (drifting, zooming, focus and light changing, noise) through the live blur on the iPhone. The John French name was blurred in **40% of frames, against 17–20% before** (the "about a quarter, flickering" seen live); the rest is mostly waiting for the first good reading (only 3–7 of ~16 readings get the name on this rough clip). 22 single-frame boxes stayed hidden. Self-test 9–15 ms per frame with boxes being followed; live private test 22–23 fps.
-- **Imported videos (Dec 6), same check:** an imported video was blurred frame by frame, with nothing held or followed, so every frame the models missed showed the sign: **29%** of frames on that clip, against 58% live. With the live steady boxes and hold (on the video's clock) and the careful reader on every frame: **89%**, in the same export time (14 s for the 10 s clip).
+- **Imported videos (Dec 7), same check, now a real import:** see "Import video" below.
 - **John French VC Memorial Library (slide 9):** the sign model scores it under 0.04 even zoomed in (it has never learned white lettering on glass), so the careful reader (step 4 above) now blurs it: the whole "TOOWOOMBA REGION / JOHN FRENCH VC / MEMORIAL LIBRARY" sign, while its Opening Hours stay clear. On the slides it adds only that sign and Humboldt's phone number and web address. On the 2,921 test photos: building names 51.7% → **53.2%**, plates and street signs unchanged, 110 extra blurs on unlabelled text (the model makes 829), many of them real names the labels missed ("HEART CENTER"). On the iPhone the stream runs the same (22–23 fps, 36–38 ms).
 - **Slides, round 4 (same in Python and with the phone's code):** the same as round 3. Street signs 5 of 6, all ONE WAY signs clear; CIDL, Humboldt and both plates blurred; the Hours boards and the storefront clear; McKeldin and John French still missed.
 
@@ -142,6 +142,28 @@ Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without th
 - **Weak spot:** building names (51.7% with round 4) are still the weakest. Hand-checked boxes from our own Record-only clips would help most. Only 61 real street signs are in the test set, so that number moves a lot with each sign.
 
 **Model files** (`SignDetector.mlpackage` 21 MB since round 4, `SignChecker.mlpackage` 3 MB, `PlatesYOLO.mlpackage` 6 MB) stay out of git. `train.py` makes the first two and `make_plate_model.py` the third. Ultralytics YOLOv8 is AGPL-3.0: fine for a class project, worth checking before any other use.
+
+## Import video (Meta glasses clips)
+
+**Import video** blurs a clip from Photos on the iPhone (`ImportBlur.swift`). Live only knows the frames so far; an imported clip is all there, so it's done in three steps:
+
+1. **Look:** every frame, in order, through the same detectors as live (faces, guests, the sign models, the plate detector), with the careful reader on every frame. Only the boxes are kept, never the pictures. The screen shows "Finding faces and signs… %".
+2. **Join up:** each face's and sign's boxes are linked from frame to frame, looking backwards and forwards. A frame where the detectors missed it gets a box between where it was just before and just after (gaps up to 1.2 s for plates and signs, 0.6 s for faces), so the blur doesn't flicker off, and the box moves with the sign when the head turns instead of staying where it was. Plates and signs are also blurred from 0.5 s before they're first found to 0.5 s after they're last found; faces from 0.3 s before to 0.5 s after. A plate or sign box found in only one frame isn't blurred (as live). No filled-in face box is put on a recognized guest.
+3. **Blur:** the clip is written out with those boxes blurred and its original sound. A frame with no result, or whose detectors failed, is fully blurred.
+
+The same clip always gives the same result (the models give the same answer for the same picture), so importing it again doesn't help.
+
+**Checked (Dec 7, `-glassguard-follow-check`, iPhone 18 Pro):** the check writes test clips to video files, imports them the way the screen does, and compares every frame that comes out with the one that went in. A "flicker" is a stretch where the sign is unblurred between two blurred stretches.
+
+| Clip | Old import (each frame on its own) | Joined up | Live, steady boxes |
+|---|---|---|---|
+| Slide 9 (John French library name), landscape, hand-held | 30%, 15 flickers | **92%, 4 flickers** | 50–69%, 3 flickers |
+| Slide 10 (WALNUT ST), glasses-shaped 1440×1920, far (22% of the width), head turning | 92%, 13 flickers | **99%, 1 flicker** | |
+| Slide 9, glasses-shaped, the picture 62% of the width | 1% | 7–9% | |
+
+Import time was 13–16 s for a 10 s clip at first; it rose to about a minute as the phone warmed up over many runs in a row.
+
+**Still not caught: far building names.** The sign model doesn't find building lettering like the library's, so only the careful reader can, and at that size in a 1440×1920 clip it can't read it. Tried and dropped, since neither helped this: the sign models and the reader also looking at four overlapping pieces of each frame (2–4 times slower), and a lower smallest-text setting for the reader. The fix is training the sign model on far building names.
 
 ## Guest recognition (who is NOT blurred)
 
@@ -228,6 +250,8 @@ With **Save a copy** on:
 |---|---|
 | `GlassGuardApp.swift` | Starts the app with its two tabs, and runs the 14-day clean-up on every launch. |
 | `StreamView.swift` | The Stream tab (source picker, preview with flip button, Live / Private test, Go live with confirmation) and the ⚙︎ settings sheet. |
+| `VideoImportSheet.swift` | The Import video screen: pick a clip from Photos, guests on or off, progress, share the blurred copy. |
+| `ImportBlur.swift` | Blurs an imported video in three steps: look at every frame (boxes only), join each face's and sign's boxes up across frames looking both ways, then write the video out blurred. See "Import video". |
 | `PhoneBlur.swift` | Blurring on the phone: Vision faces + text, mosaic blur, fail-closed (150 ms budget), recognized guests left clear, and the Text filter's three sources (fast reader, plate detector, careful reader). |
 | `SensitiveText.swift` | Decides which lines of text to blur: plates, street signs and building names; everything else stays clear. |
 | `PlateDetector.swift` | Finds license plates by how they look with a YOLOv8 model (Core ML). |
@@ -299,4 +323,4 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-faceid-check [s]` | Front camera: scans the first face it sees as Guest 1, then for s seconds (default 40) logs every 2 s how many faces were shown vs. blurred and their similarity to the guest. Show it someone else to test a stranger. Nothing is saved; the guest is deleted at the end |
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |
 | `-glassguard-no-mic` | Stream without sound (to compare against a stream with sound) |
-| `-glassguard-follow-check <file> <x> <y> <w> <h>` | Plays a picture copied into the app's Documents (`xcrun devicectl device copy to … --domain-type appDataContainer`) as a 10 s moving clip through the live blur (with and without steady boxes) and as an imported video (old frame-by-frame way, and with steady boxes), and logs how often the area x,y,w,h (pixels, from the top left) is blurred |
+| `-glassguard-follow-check <file> <x> <y> <w> <h>` | Plays a picture copied into the app's Documents (`xcrun devicectl device copy to … --domain-type appDataContainer`) as a 10 s moving clip through the live blur (with and without steady boxes), then writes it as a landscape clip and a 1440×1920 glasses-like one (optional 7th value: the picture's share of its width, default 0.62) and imports both (old way and joined up), and logs how often the area x,y,w,h (pixels, from the top left) is blurred |

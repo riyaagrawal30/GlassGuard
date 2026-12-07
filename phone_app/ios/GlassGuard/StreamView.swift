@@ -314,6 +314,7 @@ struct StreamView: View {
     // MARK: - Guest scan
 
     private func beginScan() {
+        ScanProgress.shared.reset()   // never show a ring left from an earlier scan
         scanning = true
         Task { await direct.attachCamera() }   // the phone camera, also when streaming from the laptop
         print("[GlassGuard] guests: scan started")
@@ -336,6 +337,7 @@ struct StreamView: View {
 
     private func endScan() {
         scanning = false
+        ScanProgress.shared.reset()
         switchTo(source)   // e.g. turn the phone camera off again for Laptop webcam / Meta glasses
         print("[GlassGuard] guests: scan closed")
     }
@@ -440,12 +442,16 @@ struct StreamView: View {
     //   -glassguard-midstream-scan                      PRIVATE Twitch test on the front camera; after 6 s scans
     //                                                   whoever faces it as a guest mid-stream, logs, stops at 30 s
     //   -glassguard-text-check [s]                      back camera: every 2 s logs the text lines read and which are blurred
+    //   -glassguard-scan-restart-check                  cancel a guest scan after 0.6 s and scan again at once; logs that
+    //                                                   the first stopped and the second finished (didn't hang)
     //   -glassguard-faceid-check [s]                    scan whoever faces the front camera as a guest, then
     //                                                   log for s seconds how often they're recognized
     //   -glassguard-flip-check                          flip the camera 4 times and log how long each takes
     //   -glassguard-ring-demo                           play the guest scan ring without a camera (works in Simulator)
-    //   -glassguard-follow-check <file in Documents> <x> <y> <w> <h>   play a picture as a moving clip through the
-    //                                                   live blur and log how often the sign at x,y,w,h is blurred
+    //   -glassguard-follow-check <file in Documents> <x> <y> <w> <h> [glasses width]   play a picture as a moving clip
+    //                                                   through the live blur and as imported videos (a landscape clip and
+    //                                                   a 1440x1920 glasses-like one, the picture that share of its width),
+    //                                                   and log how often the sign at x,y,w,h is blurred
     //   -glassguard-record   -glassguard-flip-after <s>   -glassguard-stop-after <s>   -glassguard-no-mic (stream without sound)
 
     private func runDeveloperTestIfAsked() {
@@ -461,7 +467,11 @@ struct StreamView: View {
         if let i = args.firstIndex(of: "-glassguard-follow-check"), args.count > i + 5 {
             let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent(args[i + 1])
             let n = args[(i + 2)...(i + 5)].compactMap { Double($0) }
-            if n.count == 4 { direct.runFollowCheck(path: file.path, sign: CGRect(x: n[0], y: n[1], width: n[2], height: n[3])) }
+            // Optional 7th: how much of the glasses clip's width the picture takes (smaller = farther away).
+            let far = args.count > i + 6 ? Double(args[i + 6]) : nil
+            if n.count == 4 {
+                direct.runFollowCheck(path: file.path, sign: CGRect(x: n[0], y: n[1], width: n[2], height: n[3]), glassesWidth: far ?? 0.62)
+            }
             return
         }
         if args.contains("-glassguard-ring-demo") {
@@ -530,6 +540,25 @@ struct StreamView: View {
             source = .phone
             let seconds = value("-glassguard-faceid-check").flatMap(Double.init) ?? 40
             run = { await direct.attachCamera(); await runFaceIDCheck(seconds: seconds) }
+        } else if args.contains("-glassguard-scan-restart-check") {
+            run = {
+                // A scan cancelled after 0.6 s, then a new one straight away (Cancel, then Scan again):
+                // the first must stop and the second must finish on its own, not hang.
+                await direct.attachCamera()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                let camera = direct.camera
+                let first = Task { await GuestScan.capture(camera: camera) }
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                let cancelled = CACurrentMediaTime()
+                first.cancel()
+                _ = await first.value
+                let stopped = CACurrentMediaTime()
+                let second = await GuestScan.capture(camera: camera)
+                let outcome: String
+                switch second { case .success: outcome = "face found"; case let .failure(problem): outcome = problem }
+                print(String(format: "[GlassGuard] scan restart check: cancelled scan stopped in %.0f ms; next scan finished "
+                             + "in %.1f s: %@", (stopped - cancelled) * 1000, CACurrentMediaTime() - stopped, outcome))
+            }
         } else if args.contains("-glassguard-blur-selftest") {
             source = .phone
             run = { direct.runBlurSelfTest() }

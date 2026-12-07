@@ -245,10 +245,19 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     // MARK: - Still pictures (guest scan)
 
     /// One still picture from the camera (for the guest face scan). Kept in memory only.
-    func snapshot(completion: @escaping (CGImage?) -> Void) {
-        queue.async { self.snapshotHandler = completion }
+    /// Every waiting request gets the same next frame, and a request no frame answers within `timeout`
+    /// gets nil (the camera is off or switching), so a guest scan can never wait forever. (There was
+    /// one slot: a second scan's request replaced the first's, and the replaced one waited forever.)
+    func snapshot(timeout: TimeInterval = 2, completion: @escaping (CGImage?) -> Void) {
+        queue.async {
+            let id = UUID()
+            self.snapshotHandlers[id] = completion
+            self.queue.asyncAfter(deadline: .now() + timeout) {
+                if let late = self.snapshotHandlers.removeValue(forKey: id) { DispatchQueue.main.async { late(nil) } }
+            }
+        }
     }
-    private var snapshotHandler: ((CGImage?) -> Void)?
+    private var snapshotHandlers: [UUID: (CGImage?) -> Void] = [:]   // only on `queue`
     private let snapshotContext = CIContext()
     private var rawSnapshotHandler: ((CGImage?) -> Void)?
 
@@ -288,17 +297,18 @@ final class PhoneCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
             print("[GlassGuard] camera: camera gives \(Int(size.width))x\(Int(size.height))"
                   + (size.width > size.height ? " (wide), scaled to 1280x720" : " (upright), middle strip cut to 1280x720"))
         }
-        let wantsSnapshot = snapshotHandler != nil
+        let wantsSnapshot = !snapshotHandlers.isEmpty
         guard sending || wantsSnapshot else { return }
         let now = CACurrentMediaTime()
         if !wantsSnapshot && now - lastFrame < minInterval * 0.9 { return }   // keep to the chosen frame rate
         guard let pixels = landscapeFrame(raw) else { return }
 
-        if let handler = snapshotHandler {
-            snapshotHandler = nil
+        if wantsSnapshot {
+            let handlers = Array(snapshotHandlers.values)
+            snapshotHandlers = [:]
             let image = CIImage(cvPixelBuffer: pixels)
             let still = snapshotContext.createCGImage(image, from: image.extent)   // copy: buffers get reused
-            DispatchQueue.main.async { handler(still) }
+            DispatchQueue.main.async { handlers.forEach { $0(still) } }
         }
         guard sending, now - lastFrame >= minInterval * 0.9 else { return }
         lastFrame = now

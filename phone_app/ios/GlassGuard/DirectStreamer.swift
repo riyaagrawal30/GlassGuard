@@ -523,95 +523,203 @@ final class DirectStreamer: ObservableObject {
     /// first without following read building names (a reading's boxes last 1 s), then with it.
     /// `sign` is the sign's place in the picture (pixels, origin top-left); logs how many frames
     /// had it blurred.
-    func runFollowCheck(path: String, sign: CGRect) {
+    func runFollowCheck(path: String, sign: CGRect, glassesWidth: Double = 0.62) {
         guard let source = CIImage(contentsOf: URL(fileURLWithPath: path)) else {
             print("[GlassGuard] follow check: can't open \(path)"); return
         }
         UIApplication.shared.isIdleTimerDisabled = true   // a locked phone slows the app right down
+        let w = source.extent.width, h = source.extent.height
+        let signBL = CGRect(x: sign.minX, y: h - sign.maxY, width: sign.width, height: sign.height)
+        let context = CIContext()
+        let noise = CIFilter(name: "CIRandomGenerator")!.outputImage!
+        /// Frame n of a 30 fps test clip and where the sign's middle is in it. Hand-held camera: drifts,
+        /// zooms a little, focus and light come and go, sensor noise. `glasses`: a 1440 x 1920 upright
+        /// frame like a Meta glasses clip, the picture smaller (farther away) and the head turning.
+        func clipFrame(_ n: Int, glasses: Bool) -> (image: CIImage, sign: CGRect, size: CGSize) {
+            let t = Double(n) / 30
+            let size = glasses ? CGSize(width: 1440, height: 1920) : CGSize(width: 1280, height: 720)
+            let place: CGAffineTransform
+            if glasses {
+                let fit = 1440 * glassesWidth / w   // the picture this much of the frame wide: smaller is farther
+                let zoom = 1 + 0.05 * sin(2 * .pi * t / 3)
+                place = CGAffineTransform(translationX: -w / 2, y: -h / 2)
+                    .concatenating(CGAffineTransform(scaleX: fit * zoom, y: fit * zoom))
+                    .concatenating(CGAffineTransform(translationX: 720 + 330 * sin(2 * .pi * t / 4), y: 1000 + 80 * sin(2 * .pi * t / 2.6)))
+            } else {
+                let cropW = min(w, h * 16 / 9), cropH = cropW * 9 / 16
+                let base = CGAffineTransform(translationX: -(w - cropW) / 2, y: -(h - cropH) / 2)
+                    .concatenating(CGAffineTransform(scaleX: 1280 / cropW, y: 1280 / cropW))
+                let zoom = 0.9 + 0.06 * sin(2 * .pi * t / 3)   // a bit farther away than the slide
+                place = base.concatenating(CGAffineTransform(translationX: -640, y: -360)
+                    .concatenating(CGAffineTransform(scaleX: zoom, y: zoom))
+                    .concatenating(CGAffineTransform(translationX: 640 + 25 * sin(2 * .pi * t / 2.3), y: 360 + 15 * sin(2 * .pi * t / 1.7))))
+            }
+            let grain = noise.transformed(by: CGAffineTransform(translationX: CGFloat(n * 37 % 500), y: CGFloat(n * 91 % 500)))
+                .applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: 0.08, y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: 0.08, z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: 0.08, w: 0),
+                    "inputBiasVector": CIVector(x: -0.04, y: -0.04, z: -0.04, w: 0)])
+            let frameRect = CGRect(origin: .zero, size: size)
+            let picture = glasses
+                ? source.transformed(by: place).composited(over: CIImage(color: CIColor(red: 0.35, green: 0.38, blue: 0.36)))
+                : source.transformed(by: place).clampedToExtent()
+            let image = picture
+                .applyingGaussianBlur(sigma: 0.6 + 1.4 * (0.5 + 0.5 * sin(2 * .pi * t / 1.3)))
+                .applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.3 * sin(2 * .pi * t / 2.9)])
+                .applyingFilter("CIAdditionCompositing", parameters: ["inputBackgroundImage": grain])
+                .cropped(to: frameRect)
+            let placed = signBL.applying(place)   // the middle of the sign as it is in this frame
+            let target = placed.insetBy(dx: placed.width * 0.1, dy: placed.height * 0.1).intersection(frameRect)
+            return (image, target, size)
+        }
+        /// Fine detail in a patch: how far each pixel is from a softened copy. The blur wipes it out;
+        /// colour processing and video compression alone don't.
+        func detail(_ image: CIImage, _ rect: CGRect) -> Int {
+            let patch = image.cropped(to: rect)
+            let soft = patch.clampedToExtent().applyingGaussianBlur(sigma: 2).cropped(to: rect)
+            let diff = patch.applyingFilter("CIDifferenceBlendMode", parameters: ["inputBackgroundImage": soft])
+                .applyingFilter("CIAreaAverage", parameters: ["inputExtent": CIVector(cgRect: rect)])
+            var px = [UInt8](repeating: 0, count: 4)
+            context.render(diff, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
+            return Int(px[0]) + Int(px[1]) + Int(px[2])
+        }
+        /// "blurred in x of y frames (z%), n drop-outs": a drop-out is a stretch of unblurred frames
+        /// between two blurred ones (the blur flickering off and back on).
+        func summary(_ blurred: [Bool?]) -> String {
+            let seen = blurred.compactMap { $0 }
+            let yes = seen.filter { $0 }.count
+            var drops = 0, wasBlurred = false, gap = false
+            for b in seen {
+                if b { if wasBlurred && gap { drops += 1 }; wasBlurred = true; gap = false } else if wasBlurred { gap = true }
+            }
+            return "sign blurred in \(yes) of \(seen.count) frames (\(seen.isEmpty ? 0 : 100 * yes / seen.count)%), \(drops) drop-outs"
+        }
+
         DispatchQueue.global(qos: .userInitiated).async {
-            let w = source.extent.width, h = source.extent.height
-            let signBL = CGRect(x: sign.minX, y: h - sign.maxY, width: sign.width, height: sign.height)
-            let cropW = min(w, h * 16 / 9), cropH = cropW * 9 / 16
-            let base = CGAffineTransform(translationX: -(w - cropW) / 2, y: -(h - cropH) / 2)
-                .concatenating(CGAffineTransform(scaleX: 1280 / cropW, y: 1280 / cropW))
-            let context = CIContext()
+            // Live, on the landscape clip: without and with steady boxes.
             var pool: CVPixelBufferPool?
             CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                                                kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720,
                                                kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &pool)
-            let noise = CIFilter(name: "CIRandomGenerator")!.outputImage!
-            // Live without and with steady boxes, then the same clip as an imported video (its own clock,
-            // as fast as it goes), the old way and with steady boxes.
-            for (name, imported, following) in [("live, steady boxes off (old)", false, false),
-                                                ("live, steady boxes ON", false, true),
-                                                ("imported video, frame by frame (old)", true, false), ("imported video, steady boxes", true, true)] {
-                let blur = PhoneBlurPipeline(offline: imported)
+            for following in [false, true] {
+                let blur = PhoneBlurPipeline()
                 blur.hideFaces = false; blur.hideText = true; blur.followTextOn = following
-                var blurred = 0, inView = 0
-                var perSecond: [String] = []
-                let frames = 300, start = CACurrentMediaTime()
-                for n in 0..<frames { autoreleasepool {   // free each frame's pictures (this loop isn't the camera's)
-                    let t = Double(n) / 30
-                    // Hand-held camera: drifts, zooms a little, focus and light come and go, sensor noise.
-                    let zoom = 0.9 + 0.06 * sin(2 * .pi * t / 3)   // a bit farther away than the slide
-                    let move = CGAffineTransform(translationX: -640, y: -360).concatenating(CGAffineTransform(scaleX: zoom, y: zoom))
-                        .concatenating(CGAffineTransform(translationX: 640 + 25 * sin(2 * .pi * t / 2.3), y: 360 + 15 * sin(2 * .pi * t / 1.7)))
-                    let place = base.concatenating(move)
-                    let grain = noise.transformed(by: CGAffineTransform(translationX: CGFloat(n * 37 % 500), y: CGFloat(n * 91 % 500)))
-                        .applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: 0.08, y: 0, z: 0, w: 0),
-                            "inputGVector": CIVector(x: 0, y: 0.08, z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: 0.08, w: 0),
-                            "inputBiasVector": CIVector(x: -0.04, y: -0.04, z: -0.04, w: 0)])
-                    let frame = source.transformed(by: place).clampedToExtent()
-                        .applyingGaussianBlur(sigma: 0.6 + 1.4 * (0.5 + 0.5 * sin(2 * .pi * t / 1.3)))
-                        .applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.3 * sin(2 * .pi * t / 2.9)])
-                        .applyingFilter("CIAdditionCompositing", parameters: ["inputBackgroundImage": grain])
-                        .cropped(to: CGRect(x: 0, y: 0, width: 1280, height: 720))
+                var blurred: [Bool?] = []
+                let start = CACurrentMediaTime()
+                for n in 0..<300 { autoreleasepool {   // free each frame's pictures (this loop isn't the camera's)
+                    let (frame, target, _) = clipFrame(n, glasses: false)
                     var buffer: CVPixelBuffer?
                     CVPixelBufferPoolCreatePixelBuffer(nil, pool!, &buffer)
                     guard let buffer else { return }
                     context.render(frame, to: buffer, bounds: CGRect(x: 0, y: 0, width: 1280, height: 720), colorSpace: CGColorSpaceCreateDeviceRGB())
-                    // Is the middle of the sign blurred? Unblurred pixels come out exactly as they went in.
-                    let target = signBL.applying(place).insetBy(dx: signBL.width * 0.1, dy: signBL.height * 0.1)
-                        .intersection(CGRect(x: 0, y: 0, width: 1280, height: 720))
-                    guard let out = blur.process(buffer, presentationTime: imported ? t : nil) else { return }
+                    guard let out = blur.process(buffer) else { return }
                     if target.width > 20, target.height > 20 {
-                        inView += 1
-                        // Fine detail in a patch: how far each pixel is from a softened copy. The blur wipes
-                        // it out; colour processing alone doesn't.
-                        func detail(_ image: CIImage, _ rect: CGRect) -> Int {
-                            let patch = image.cropped(to: rect)
-                            let soft = patch.clampedToExtent().applyingGaussianBlur(sigma: 2).cropped(to: rect)
-                            let diff = patch.applyingFilter("CIDifferenceBlendMode", parameters: ["inputBackgroundImage": soft])
-                                .applyingFilter("CIAreaAverage", parameters: ["inputExtent": CIVector(cgRect: rect)])
-                            var px = [UInt8](repeating: 0, count: 4)
-                            context.render(diff, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
-                            return Int(px[0]) + Int(px[1]) + Int(px[2])
-                        }
                         // Both straight from their frame buffers, so they're compared the same way.
-                        let was = detail(CIImage(cvPixelBuffer: buffer), target)
-                        let now = detail(CIImage(cvPixelBuffer: out.buffer), target)
-                        if n < 3 || n % 15 == 0 {
-                            func r(_ b: CGRect) -> String { "x\(Int(b.minX))-\(Int(b.maxX)) y\(Int(b.minY))-\(Int(b.maxY))" }
-                            print("[GlassGuard] follow check frame \(n): sign detail \(was) -> \(now); sign at \(r(target)); "
-                                  + "followed \(blur.followedBoxes.map(r))")
-                        }
-                        if now * 2 < was { blurred += 1 }
-                    }
-                    if n % 30 == 29 {
-                        perSecond.append("\(blurred)")
-                        print("[GlassGuard] follow check second \((n + 1) / 30): followed \(blur.followedBoxes.count), "
-                              + "free memory \(os_proc_available_memory() / 1_000_000) MB")
-                    }
-                    let due = start + Double(n + 1) / 30   // real time, like a camera (an import goes as fast as it can)
-                    let wait = due - CACurrentMediaTime()
-                    if !imported && wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                        blurred.append(detail(CIImage(cvPixelBuffer: out.buffer), target) * 2 < detail(CIImage(cvPixelBuffer: buffer), target))
+                    } else { blurred.append(nil) }
+                    let wait = start + Double(n + 1) / 30 - CACurrentMediaTime()   // real time, like a camera
+                    if wait > 0 { Thread.sleep(forTimeInterval: wait) }
                 } }
-                print("[GlassGuard] follow check (\(name), \(String(format: "%.1f", CACurrentMediaTime() - start)) s): sign blurred in "
-                      + "\(blurred) of \(inView) frames (\(inView > 0 ? 100 * blurred / inView : 0)%); running total each second "
-                      + "\(perSecond.joined(separator: " ")); careful readings \(blur.carefulReadings), "
-                      + "\(blur.carefulReadingsWithNames) found the name; boxes seen only once (not blurred): \(blur.seenOnce); dropped: tracker lost \(blur.lostByTracker), not seen again \(blur.timedOut)")
+                print("[GlassGuard] follow check (landscape clip, live, steady boxes \(following ? "ON" : "off (old)")): \(summary(blurred)); "
+                      + "boxes seen only once (not blurred): \(blur.seenOnce); free memory \(os_proc_available_memory() / 1_000_000) MB")
+            }
+            // Imported: each clip written to a video file, imported the way the Import video screen does
+            // it, and the result compared frame by frame with the file that went in.
+            Task {
+                for glasses in [false, true] {
+                    let name = glasses ? "glasses clip (1440x1920, picture \(Int(glassesWidth * 100))% wide, head turns)" : "landscape clip"
+                    let frames = glasses ? 240 : 300
+                    do {
+                        let size = clipFrame(0, glasses: glasses).size
+                        let clip = FileManager.default.temporaryDirectory.appendingPathComponent("follow-check-\(UUID().uuidString).mp4")
+                        try Self.writeClip(clip, size: size, frames: frames, context: context) { clipFrame($0, glasses: glasses).image }
+                        defer { try? FileManager.default.removeItem(at: clip) }
+                        for (way, join) in [("old: each frame on its own", false), ("joined up", true)] {
+                            ImportBlur.joinFrames = join
+                            let start = CACurrentMediaTime()
+                            let out = try await ImportBlur.export(clip, guests: [], signsOnly: true)
+                            let took = CACurrentMediaTime() - start
+                            var blurred: [Bool?] = []
+                            var misses: [String] = []
+                            let plan = ImportBlur.lastPlan
+                            try Self.readTwo(clip, out) { n, input, output in
+                                let target = clipFrame(n, glasses: glasses).sign
+                                guard target.width > 12, target.height > 8 else { blurred.append(nil); return }
+                                let was = detail(input, target), now = detail(output, target)
+                                blurred.append(now * 2 < was)
+                                // Where the boxes were in the first few frames the sign wasn't blurred.
+                                if now * 2 >= was, misses.count < 6, n < plan.count {
+                                    func r(_ b: CGRect) -> String { "x\(Int(b.minX))-\(Int(b.maxX)) y\(Int(b.minY))-\(Int(b.maxY))" }
+                                    misses.append("frame \(n): detail \(was)->\(now), sign \(r(target)), boxes \(plan[n].text.map(r))")
+                                }
+                            }
+                            if join { misses.forEach { print("[GlassGuard] follow check miss: \($0)") } }
+                            try? FileManager.default.removeItem(at: out.deletingLastPathComponent())
+                            print("[GlassGuard] follow check (\(name), import, \(way), \(String(format: "%.0f", took)) s): \(summary(blurred))")
+                        }
+                    } catch {
+                        print("[GlassGuard] follow check (\(name), import): failed: \(error)")
+                    }
+                }
+                ImportBlur.joinFrames = true
+                print("[GlassGuard] follow check: done")
             }
         }
+    }
+
+    /// Developer follow check: writes `frames` pictures as a 30 fps H.264 file (high quality).
+    private static func writeClip(_ url: URL, size: CGSize, frames: Int, context: CIContext, frame: (Int) -> CIImage) throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 25_000_000]])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height)])
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+        for n in 0..<frames {
+            try autoreleasepool {
+                while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
+                var buffer: CVPixelBuffer?
+                guard let pool = adaptor.pixelBufferPool else { throw VideoImportError.frameRender }
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+                guard let buffer else { throw VideoImportError.frameRender }
+                context.render(frame(n), to: buffer, bounds: CGRect(origin: .zero, size: size), colorSpace: CGColorSpaceCreateDeviceRGB())
+                adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(n), timescale: 30))
+            }
+        }
+        input.markAsFinished()
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        done.wait()
+        guard writer.status == .completed else { throw writer.error ?? VideoImportError.exportFailed }
+    }
+
+    /// Developer follow check: steps through two videos together, frame by frame.
+    private static func readTwo(_ a: URL, _ b: URL, each: (Int, CIImage, CIImage) -> Void) throws {
+        func open(_ url: URL) throws -> (AVAssetReader, AVAssetReaderTrackOutput) {
+            let asset = AVURLAsset(url: url)
+            guard let track = asset.tracks(withMediaType: .video).first else { throw VideoImportError.unreadable }
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+            reader.add(output)
+            reader.startReading()
+            return (reader, output)
+        }
+        let (ra, oa) = try open(a), (rb, ob) = try open(b)
+        var n = 0
+        while true {
+            let done: Bool = autoreleasepool {
+                guard let sa = oa.copyNextSampleBuffer(), let sb = ob.copyNextSampleBuffer(),
+                      let pa = CMSampleBufferGetImageBuffer(sa), let pb = CMSampleBufferGetImageBuffer(sb) else { return true }
+                each(n, CIImage(cvPixelBuffer: pa), CIImage(cvPixelBuffer: pb))
+                return false
+            }
+            if done { break }
+            n += 1
+        }
+        ra.cancelReading(); rb.cancelReading()
     }
 
     /// Run a known picture through the same steps as camera frames (the camera's frame conversion,
