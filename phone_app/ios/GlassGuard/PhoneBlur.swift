@@ -177,7 +177,12 @@ final class PhoneBlurPipeline {
                     }
                 }
                 var faceResults = hideFaces ? ((recognize ? faceMarks.results : faceRects.results) ?? []) : []
-                if recognize {
+                importGuesses = []
+                if recognize && offline {
+                    // An import decides who is a guest per face over the whole clip (ImportBlur.swift), so
+                    // here every face is kept, with the guest it looks like in this frame.
+                    importGuesses = guessGuests(faceResults, guests: guests, image: image)
+                } else if recognize {
                     let (shown, rest) = matchGuests(faceResults, guests: guests, image: image, now: time)
                     guestBoxes = rects(shown, margin: faceMargin)   // same margin as held face boxes, to compare them
                     faceResults = rest
@@ -202,8 +207,11 @@ final class PhoneBlurPipeline {
                         guard offline || (CACurrentMediaTime() - start) * 1000 < budgetMs / 2 else { break }
                         let candidates = try detectFacesInNextTile(image)
                         for candidate in candidates {
+                            // (In an import the whole-frame faces include the guests, so a piece of one, such as
+                            // the nose and mouth, is that face too and not a new one.)
                             if !faceBoxes.contains(where: { Self.overlap($0, candidate) > 0.5 }),
-                               !guestBoxes.contains(where: { matchesGuestBox($0, candidate) }) {
+                               !guestBoxes.contains(where: { matchesGuestBox($0, candidate) }),
+                               !(offline && faceBoxes.contains(where: { matchesGuestBox($0, candidate) })) {
                                 faceBoxes.append(candidate)
                             }
                         }
@@ -228,11 +236,31 @@ final class PhoneBlurPipeline {
 
     /// For an imported video (ImportBlur.swift): one frame's detections at `time` (seconds into the
     /// video), with nothing held or followed: the import joins the frames up itself, looking both ways.
+    /// Every face is listed (guests too), with the guest it looks like in this frame, if any.
     func findings(_ pixels: CVPixelBuffer, time: TimeInterval) -> ImportBlur.Frame {
         let image = CIImage(cvPixelBuffer: pixels)
-        let (found, guests, status) = detect(pixels, image: image, start: CACurrentMediaTime(), time: time)
-        return ImportBlur.Frame(time: time, size: image.extent.size, faces: found.filter(\.isFace).map(\.box),
-                                text: found.filter { !$0.isFace }.map(\.box), guests: guests, failed: status != "ok")
+        let (found, _, status) = detect(pixels, image: image, start: CACurrentMediaTime(), time: time)
+        let faces = found.filter(\.isFace).map(\.box)
+        let guesses = (0..<faces.count).map { $0 < importGuesses.count ? importGuesses[$0] : (guest: nil, checked: false) }
+        return ImportBlur.Frame(time: time, size: image.extent.size, faces: faces,
+                                faceGuest: guesses.map(\.guest), faceChecked: guesses.map(\.checked),
+                                text: found.filter { !$0.isFace }.map(\.box), failed: status != "ok")
+    }
+
+    /// Imports: for each whole-frame face of the last frame, the guest it matched (nil: none) and
+    /// whether it could be checked at all (big enough, one of the 4 biggest, a faceprint made).
+    private var importGuesses: [(guest: Int?, checked: Bool)] = []
+
+    /// Imports: the guest each face looks like in this frame (same bar as live), with no "two frames in
+    /// a row" rule: the import looks at the face's whole time in the clip instead.
+    private func guessGuests(_ faces: [VNFaceObservation], guests: [GuestPrint], image: CIImage) -> [(guest: Int?, checked: Bool)] {
+        let biggest = Set(faces.sorted { $0.boundingBox.width > $1.boundingBox.width }.prefix(4).map(\.uuid))
+        return faces.map { face in
+            guard biggest.contains(face.uuid), let faceprint = FaceRecognizer.shared.faceprint(of: face, in: image),
+                  let best = FaceRecognizer.bestMatch(faceprint, among: guests) else { return (nil, false) }
+            let faceWidth = face.boundingBox.width * image.extent.width
+            return (best.score >= FaceRecognizer.matchThreshold(faceWidth: faceWidth) ? best.number : nil, true)
+        }
     }
 
     /// An imported frame (at the origin) with these boxes blurred, or all of it when `failed`.

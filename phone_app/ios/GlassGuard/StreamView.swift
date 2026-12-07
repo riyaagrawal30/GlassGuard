@@ -442,6 +442,9 @@ struct StreamView: View {
     //   -glassguard-midstream-scan                      PRIVATE Twitch test on the front camera; after 6 s scans
     //                                                   whoever faces it as a guest mid-stream, logs, stops at 30 s
     //   -glassguard-text-check [s]                      back camera: every 2 s logs the text lines read and which are blurred
+    //   -glassguard-guest-import-check <guest folder> <stranger folder>   photo folders in Documents (13+ and 8+
+    //                                                   LFW photos): imports a clip of the guest beside a stranger and logs
+    //                                                   how often each is blurred
     //   -glassguard-scan-restart-check                  cancel a guest scan after 0.6 s and scan again at once; logs that
     //                                                   the first stopped and the second finished (didn't hang)
     //   -glassguard-faceid-check [s]                    scan whoever faces the front camera as a guest, then
@@ -540,6 +543,8 @@ struct StreamView: View {
             source = .phone
             let seconds = value("-glassguard-faceid-check").flatMap(Double.init) ?? 40
             run = { await direct.attachCamera(); await runFaceIDCheck(seconds: seconds) }
+        } else if let i = args.firstIndex(of: "-glassguard-guest-import-check"), args.count > i + 2 {
+            run = { direct.runGuestImportCheck(guestFolder: args[i + 1], strangerFolder: args[i + 2]) }
         } else if args.contains("-glassguard-scan-restart-check") {
             run = {
                 // A scan cancelled after 0.6 s, then a new one straight away (Cancel, then Scan again):

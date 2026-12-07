@@ -148,7 +148,8 @@ Code: `SignFinder.swift` (steps 1–2), `PhoneBlur.swift` (the rest). Without th
 **Import video** blurs a clip from Photos on the iPhone (`ImportBlur.swift`). Live only knows the frames so far; an imported clip is all there, so it's done in three steps:
 
 1. **Look:** every frame, in order, through the same detectors as live (faces, guests, the sign models, the plate detector), with the careful reader on every frame. Only the boxes are kept, never the pictures. The screen shows "Finding faces and signs… %".
-2. **Join up:** each face's and sign's boxes are linked from frame to frame, looking backwards and forwards. A frame where the detectors missed it gets a box between where it was just before and just after (gaps up to 1.2 s for plates and signs, 0.6 s for faces), so the blur doesn't flicker off, and the box moves with the sign when the head turns instead of staying where it was. Plates and signs are also blurred from 0.5 s before they're first found to 0.5 s after they're last found; faces from 0.3 s before to 0.5 s after. A plate or sign box found in only one frame isn't blurred (as live). No filled-in face box is put on a recognized guest.
+2. **Join up:** each face's and sign's boxes are linked from frame to frame, looking backwards and forwards. A frame where the detectors missed it gets a box between where it was just before and just after (gaps up to 1.2 s for plates and signs, 0.6 s for faces), so the blur doesn't flicker off, and the box moves with the sign when the head turns instead of staying where it was. Plates and signs are also blurred from 0.5 s before they're first found to 0.5 s after they're last found; faces from 0.3 s before to 0.5 s after. A plate or sign box found in only one frame isn't blurred (as live).
+   **Guests are decided per face over the whole clip**, not frame by frame: a face that matched the same guest in at least half the frames it could be checked in (and at least twice) is that guest all the way through and is never blurred; every other face is blurred all the way through. (Frame by frame, a guest turning their head or getting small fell below the bar for a frame and was blurred there, so the blur switched on and off.)
 3. **Blur:** the clip is written out with those boxes blurred and its original sound. A frame with no result, or whose detectors failed, is fully blurred.
 
 The same clip always gives the same result (the models give the same answer for the same picture), so importing it again doesn't help.
@@ -160,6 +161,13 @@ The same clip always gives the same result (the models give the same answer for 
 | Slide 9 (John French library name), landscape, hand-held | 30%, 15 flickers | **92%, 4 flickers** | 50–69%, 3 flickers |
 | Slide 10 (WALNUT ST), glasses-shaped 1440×1920, far (22% of the width), head turning | 92%, 13 flickers | **99%, 1 flicker** | |
 | Slide 9, glasses-shaped, the picture 62% of the width | 1% | 7–9% | |
+
+**Guests (`-glassguard-guest-import-check guest stranger`):** a clip of one person's photos (LFW; 5 others of them used as the scan) beside a stranger's, a new photo each second, drifting. Counted against the blur boxes the import drew.
+
+| Photos drawn at | Old import | Whole clip |
+|---|---|---|
+| 450 px (near) | guest never blurred; stranger 100% | guest never blurred; stranger 100% |
+| 170 px (far) | guest blurred in 7 frames, 6 flickers; stranger 100% | **guest never blurred**; stranger 100% |
 
 Import time was 13–16 s for a 10 s clip at first; it rose to about a minute as the phone warmed up over many runs in a row.
 
@@ -324,3 +332,5 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |
 | `-glassguard-no-mic` | Stream without sound (to compare against a stream with sound) |
 | `-glassguard-follow-check <file> <x> <y> <w> <h>` | Plays a picture copied into the app's Documents (`xcrun devicectl device copy to … --domain-type appDataContainer`) as a 10 s moving clip through the live blur (with and without steady boxes), then writes it as a landscape clip and a 1440×1920 glasses-like one (optional 7th value: the picture's share of its width, default 0.62) and imports both (old way and joined up), and logs how often the area x,y,w,h (pixels, from the top left) is blurred |
+| `-glassguard-guest-import-check <guest folder> <stranger folder>` | Photo folders in Documents (13+ photos of the guest, 8+ of a stranger, e.g. from `data/faces/lfw/photos/`): scans the guest from 5, imports a clip of the rest beside the stranger, near and far, and logs how often each is blurred |
+| `-glassguard-scan-restart-check` | Cancels a guest scan after 0.6 s and scans again at once; logs that the first stopped and the second finished (didn't hang) |

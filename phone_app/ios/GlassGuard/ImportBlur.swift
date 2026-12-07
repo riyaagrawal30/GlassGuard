@@ -10,6 +10,11 @@
 //      can't flicker off, and it moves with the sign when the head turns instead of staying put.
 //      Each one is also blurred a little before it's first found and after it's last found. A
 //      plate or sign box found in only one frame is a stray and isn't blurred (as live).
+//      Guests are decided per face over the whole clip, not frame by frame: a face that matched a
+//      guest in at least half the frames it could be checked in (and at least twice) is that guest
+//      all the way through and never blurred; any other face is blurred all the way through. (Frame
+//      by frame, a guest turning their head or getting small dropped below the bar for a frame and
+//      was blurred there, so the blur kept switching on and off.)
 //   3. BLUR: the video is written out with those boxes blurred. A frame with no result, or whose
 //      detectors failed, is blurred completely (fail closed).
 // The same video always gives the same result: the models give the same answer for the same
@@ -23,9 +28,10 @@ enum ImportBlur {
     struct Frame {
         let time: Double          // seconds into the video
         let size: CGSize
-        var faces: [CGRect]
+        var faces: [CGRect]       // every face, guests too (until joined up: then only faces to blur)
+        var faceGuest: [Int?] = []      // per face: the guest it matched in this frame, if any
+        var faceChecked: [Bool] = []    // per face: whether it could be checked against the guests
         var text: [CGRect]        // plates, street signs, building names
-        var guests: [CGRect]      // recognized guests, left clear
         var failed: Bool          // a detector failed: the whole frame is blurred
     }
 
@@ -44,6 +50,7 @@ enum ImportBlur {
     static var joinFrames = true
     /// Developer follow check: the last import's planned boxes.
     static var lastPlan: [Frame] = []
+    static var lastFound: [Frame] = []
 
     // MARK: - The whole import
 
@@ -87,8 +94,9 @@ enum ImportBlur {
         progress(1)
 
         // 2. Join the boxes up across frames.
-        let plan = Self.plan(found.sorted { $0.time < $1.time }, isGuest: blur.matchesGuestBox)
+        let plan = Self.plan(found.sorted { $0.time < $1.time })
         lastPlan = plan
+        lastFound = found
         let joined = plan.filter { !$0.text.isEmpty }.count, own = found.filter { !$0.text.isEmpty }.count
         print("[GlassGuard] import: \(found.count) frames looked at, \(found.filter(\.failed).count) failed; "
               + "plates/signs blurred in \(joined) (found in \(own) on their own)")
@@ -135,22 +143,47 @@ enum ImportBlur {
 
     // MARK: - Joining boxes up across frames
 
-    /// Every frame's boxes after joining up. A filled-in face box is never put on a recognized guest.
-    static func plan(_ frames: [Frame], isGuest: (CGRect, CGRect) -> Bool) -> [Frame] {
-        guard joinFrames else { return frames }
-        let faceBoxes = join(frames, \.faces, faces), textBoxes = join(frames, \.text, text)
+    /// Every frame's boxes to blur after joining up (faces of guests left out).
+    static func plan(_ frames: [Frame]) -> [Frame] {
         var out = frames
+        guard joinFrames else {   // the old way: each frame on its own, a face matching a guest left clear
+            for i in out.indices {
+                out[i].faces = frames[i].faces.indices.filter { frames[i].faceGuest.count <= $0 || frames[i].faceGuest[$0] == nil }
+                    .map { frames[i].faces[$0] }
+            }
+            return out
+        }
+        let faceTracks = link(frames, \.faces, faces, merge: false)
+        let guestTracks = faceTracks.filter { isGuest($0, frames) }.count
+        let faceBoxes = fill(faceTracks.filter { !isGuest($0, frames) }, frames, faces)
+        let textBoxes = fill(link(frames, \.text, text, merge: true), frames, text)
         for i in out.indices {
-            out[i].faces = faceBoxes[i].filter { box in !frames[i].guests.contains { isGuest($0, box) } }
+            out[i].faces = faceBoxes[i]
             out[i].text = textBoxes[i]
+        }
+        if frames.contains(where: { $0.faceChecked.contains(true) }) {
+            print("[GlassGuard] import: \(faceTracks.count) faces through the clip, \(guestTracks) of them guests (left clear)")
         }
         return out
     }
 
-    /// One face or sign through the video: the frames it was found in, and its box there.
-    private struct Track { var points: [(i: Int, box: CGRect)] }
+    /// Whether a face through the clip is a guest: it matched the same guest in at least 2 frames and
+    /// in at least half the frames it could be checked in.
+    private static func isGuest(_ track: Track, _ frames: [Frame]) -> Bool {
+        var checked = 0, matched: [Int: Int] = [:]
+        for p in track.points where p.k < frames[p.i].faceChecked.count && frames[p.i].faceChecked[p.k] {
+            checked += 1
+            if let guest = frames[p.i].faceGuest[p.k] { matched[guest, default: 0] += 1 }
+        }
+        let best = matched.values.max() ?? 0
+        return best >= 2 && best * 2 >= checked
+    }
 
-    private static func join(_ frames: [Frame], _ boxes: KeyPath<Frame, [CGRect]>, _ rule: Joining) -> [[CGRect]] {
+    /// One face or sign through the video: the frames it was found in, its box there, and which of that
+    /// frame's boxes it was (-1 when boxes of one thing in a frame were merged).
+    private struct Track { var points: [(i: Int, box: CGRect, k: Int)] }
+
+    private static func link(_ frames: [Frame], _ boxes: KeyPath<Frame, [CGRect]>, _ rule: Joining, merge: Bool) -> [Track] {
         var tracks: [Track] = []
         var open: [Int] = []   // tracks last found within `gap`
         for i in frames.indices {
@@ -158,8 +191,10 @@ enum ImportBlur {
             open.removeAll { t - frames[tracks[$0].points.last!.i].time > rule.gap }
             var taken = Set<Int>()
             // Biggest first, each to the track whose expected place it overlaps most.
-            for box in merged(frames[i][keyPath: boxes]).sorted(by: { $0.width * $0.height > $1.width * $1.height }) {
-                var best: (k: Int, score: CGFloat)?
+            let list = frames[i][keyPath: boxes]
+            let items = merge ? merged(list).map { ($0, -1) } : list.enumerated().map { ($1, $0) }
+            for (box, k) in items.sorted(by: { $0.0.width * $0.0.height > $1.0.width * $1.0.height }) {
+                var best: (track: Int, score: CGFloat)?
                 for k in open where !taken.contains(k) {
                     let guess = expected(tracks[k], at: t, frames)
                     var score = PhoneBlurPipeline.overlap(guess, box)
@@ -168,15 +203,20 @@ enum ImportBlur {
                     if score > (best?.score ?? 0) { best = (k, score) }
                 }
                 if let best {
-                    tracks[best.k].points.append((i, box))
-                    taken.insert(best.k)
+                    tracks[best.track].points.append((i, box, k))
+                    taken.insert(best.track)
                 } else {
-                    tracks.append(Track(points: [(i, box)]))
+                    tracks.append(Track(points: [(i, box, k)]))
                     open.append(tracks.count - 1)
                     taken.insert(tracks.count - 1)
                 }
             }
         }
+        return tracks
+    }
+
+    /// Each frame's boxes from these tracks (those found often enough).
+    private static func fill(_ tracks: [Track], _ frames: [Frame], _ rule: Joining) -> [[CGRect]] {
         var result = frames.map { _ in [CGRect]() }
         for track in tracks where track.points.count >= rule.sightings {
             fill(track, frames, rule, into: &result)

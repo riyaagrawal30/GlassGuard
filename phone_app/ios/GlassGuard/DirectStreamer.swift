@@ -17,6 +17,7 @@
 //   Record only      no Twitch: saves the ORIGINAL video + a session log, for training data
 
 import AVFoundation
+import ImageIO
 import os
 import Vision
 import SwiftUI
@@ -571,28 +572,8 @@ final class DirectStreamer: ObservableObject {
             let target = placed.insetBy(dx: placed.width * 0.1, dy: placed.height * 0.1).intersection(frameRect)
             return (image, target, size)
         }
-        /// Fine detail in a patch: how far each pixel is from a softened copy. The blur wipes it out;
-        /// colour processing and video compression alone don't.
-        func detail(_ image: CIImage, _ rect: CGRect) -> Int {
-            let patch = image.cropped(to: rect)
-            let soft = patch.clampedToExtent().applyingGaussianBlur(sigma: 2).cropped(to: rect)
-            let diff = patch.applyingFilter("CIDifferenceBlendMode", parameters: ["inputBackgroundImage": soft])
-                .applyingFilter("CIAreaAverage", parameters: ["inputExtent": CIVector(cgRect: rect)])
-            var px = [UInt8](repeating: 0, count: 4)
-            context.render(diff, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
-            return Int(px[0]) + Int(px[1]) + Int(px[2])
-        }
-        /// "blurred in x of y frames (z%), n drop-outs": a drop-out is a stretch of unblurred frames
-        /// between two blurred ones (the blur flickering off and back on).
-        func summary(_ blurred: [Bool?]) -> String {
-            let seen = blurred.compactMap { $0 }
-            let yes = seen.filter { $0 }.count
-            var drops = 0, wasBlurred = false, gap = false
-            for b in seen {
-                if b { if wasBlurred && gap { drops += 1 }; wasBlurred = true; gap = false } else if wasBlurred { gap = true }
-            }
-            return "sign blurred in \(yes) of \(seen.count) frames (\(seen.isEmpty ? 0 : 100 * yes / seen.count)%), \(drops) drop-outs"
-        }
+        func detail(_ image: CIImage, _ rect: CGRect) -> Int { Self.detail(image, rect, context: context) }
+        func summary(_ blurred: [Bool?]) -> String { Self.summary(blurred) }
 
         DispatchQueue.global(qos: .userInitiated).async {
             // Live, on the landscape clip: without and with steady boxes.
@@ -666,8 +647,129 @@ final class DirectStreamer: ObservableObject {
         }
     }
 
+    /// Developer checks: fine detail in a patch, how far each pixel is from a softened copy. The blur
+    /// wipes it out; colour processing and video compression alone don't.
+    nonisolated static func detail(_ image: CIImage, _ rect: CGRect, context: CIContext) -> Int {
+        let patch = image.cropped(to: rect)
+        let soft = patch.clampedToExtent().applyingGaussianBlur(sigma: 2).cropped(to: rect)
+        let diff = patch.applyingFilter("CIDifferenceBlendMode", parameters: ["inputBackgroundImage": soft])
+            .applyingFilter("CIAreaAverage", parameters: ["inputExtent": CIVector(cgRect: rect)])
+        var px = [UInt8](repeating: 0, count: 4)
+        context.render(diff, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
+        return Int(px[0]) + Int(px[1]) + Int(px[2])
+    }
+
+    /// Developer checks: "blurred in x of y frames (z%), n drop-outs". A drop-out is a stretch of
+    /// unblurred frames between two blurred ones (the blur flickering off and back on).
+    nonisolated static func summary(_ blurred: [Bool?], word: String = "sign") -> String {
+        let seen = blurred.compactMap { $0 }
+        let yes = seen.filter { $0 }.count
+        var drops = 0, wasBlurred = false, gap = false
+        for b in seen {
+            if b { if wasBlurred && gap { drops += 1 }; wasBlurred = true; gap = false } else if wasBlurred { gap = true }
+        }
+        return "\(word) blurred in \(yes) of \(seen.count) frames (\(seen.isEmpty ? 0 : 100 * yes / seen.count)%), \(drops) drop-outs"
+    }
+
+    /// Developer check (-glassguard-guest-import-check): a guest and a stranger side by side in an
+    /// imported clip. The guest is scanned from 5 photos of one person; the clip shows 8 other photos
+    /// of them (a new one each second, drifting like a hand-held camera) next to a stranger's photos.
+    /// The guest should stay clear all the way through, and the stranger blurred all the way through.
+    func runGuestImportCheck(guestFolder: String, strangerFolder: String) {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        func photos(_ folder: String) -> [CGImage] {
+            let dir = documents.appendingPathComponent(folder)
+            let names = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".jpg") }.sorted()
+            return names.compactMap { name in
+                guard let source = CGImageSourceCreateWithURL(dir.appendingPathComponent(name) as CFURL, nil) else { return nil }
+                return CGImageSourceCreateImageAtIndex(source, 0, nil)
+            }
+        }
+        let guest = photos(guestFolder), stranger = photos(strangerFolder)
+        guard guest.count >= 13, stranger.count >= 8 else {
+            print("[GlassGuard] guest import check: need 13 guest and 8 stranger photos, have \(guest.count) and \(stranger.count)"); return
+        }
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task.detached {
+            // The scan: a faceprint from each of the first 5 photos, as the Scan button makes them.
+            var prints: [[Float]] = []
+            for photo in guest.prefix(5) {
+                let request = VNDetectFaceLandmarksRequest()
+                try? VNImageRequestHandler(cgImage: photo).perform([request])
+                if let face = request.results?.first, let print = FaceRecognizer.shared.faceprint(of: face, in: CIImage(cgImage: photo)) {
+                    prints.append(print)
+                }
+            }
+            print("[GlassGuard] guest import check: \(prints.count) of 5 scan photos gave a faceprint")
+            let context = CIContext()
+            let size = CGSize(width: 1280, height: 720), frames = 240
+            /// Frame n: the guest on the left, the stranger on the right, and the middle of each face.
+            /// `side`: how big each photo is drawn (smaller is farther away).
+            func frame(_ n: Int, side: CGFloat) -> (image: CIImage, guest: CGRect, stranger: CGRect) {
+                let t = Double(n) / 30, second = n / 30
+                var picture = CIImage(color: CIColor(red: 0.42, green: 0.45, blue: 0.43)).cropped(to: CGRect(origin: .zero, size: size))
+                var faces: [CGRect] = []
+                for (photo, x0) in [(guest[5 + second % 8], 90.0), (stranger[second % stranger.count], 740.0 + (450 - side) / 2)] {
+                    let x = x0 + 50 * sin(2 * .pi * t / 2.3), y = 135 + 30 * sin(2 * .pi * t / 1.7)
+                    let scale = side / CGFloat(photo.width)
+                    picture = CIImage(cgImage: photo).transformed(by: CGAffineTransform(scaleX: scale, y: scale)
+                        .concatenating(CGAffineTransform(translationX: x, y: y))).composited(over: picture)
+                    // LFW photos are centred on the face: the middle 30% of the photo is the face.
+                    faces.append(CGRect(x: x + side * 0.35, y: y + side * 0.33, width: side * 0.3, height: side * 0.34))
+                }
+                let image = picture.applyingGaussianBlur(sigma: 0.5 + 0.8 * (0.5 + 0.5 * sin(2 * .pi * t / 1.3)))
+                    .cropped(to: CGRect(origin: .zero, size: size))
+                return (image, faces[0], faces[1])
+            }
+            for side: CGFloat in [450, 170] { do {
+                let clip = FileManager.default.temporaryDirectory.appendingPathComponent("guest-check-\(UUID().uuidString).mp4")
+                try Self.writeClip(clip, size: size, frames: frames, context: context) { frame($0, side: side).image }
+                defer { try? FileManager.default.removeItem(at: clip) }
+                for (way, join) in [("old: each frame on its own", false), ("whole clip", true)] {
+                    ImportBlur.joinFrames = join
+                    let start = CACurrentMediaTime()
+                    let out = try await ImportBlur.export(clip, guests: [GuestPrint(number: 1, prints: prints)])
+                    let took = CACurrentMediaTime() - start
+                    var guestBlurred: [Bool?] = [], strangerBlurred: [Bool?] = []
+                    let found = ImportBlur.lastFound, plan = ImportBlur.lastPlan
+                    try Self.readTwo(clip, out) { n, input, output in
+                        let f = frame(n, side: side)
+                        if join, [45, 200].contains(n), n < found.count {
+                            func r(_ b: CGRect) -> String { "x\(Int(b.minX))-\(Int(b.maxX)) y\(Int(b.minY))-\(Int(b.maxY))" }
+                            print("[GlassGuard] guest import check frame \(n): guest at \(r(f.guest)), stranger at \(r(f.stranger)); found "
+                                  + found[n].faces.indices.map { "\(r(found[n].faces[$0]))"
+                                      + " guest \(found[n].faceGuest.count > $0 ? String(describing: found[n].faceGuest[$0]) : "-")" }.joined(separator: ", ")
+                                  + "; blurred \(plan[n].faces.map(r))")
+                        }
+                        // Blurred = the middle of the face is inside a blur box the import drew (or the whole
+                        // frame was blurred). Counting detail is fooled by soft photos (little detail to lose).
+                        func covered(_ face: CGRect) -> Bool? {
+                            guard n < plan.count else { return nil }
+                            let middle = CGPoint(x: face.midX, y: face.midY)
+                            return plan[n].failed || plan[n].faces.contains { $0.contains(middle) }
+                        }
+                        guestBlurred.append(covered(f.guest))
+                        strangerBlurred.append(covered(f.stranger))
+                    }
+                    try? FileManager.default.removeItem(at: out.deletingLastPathComponent())
+                    func perSecond(_ b: [Bool?]) -> String {
+                        stride(from: 0, to: b.count, by: 30).map { s in String(b[s..<min(b.count, s + 30)].filter { $0 == true }.count) }
+                            .joined(separator: " ")
+                    }
+                    print("[GlassGuard] guest import check (photos \(Int(side)) px, \(way), \(String(format: "%.0f", took)) s): "
+                          + "\(Self.summary(guestBlurred, word: "GUEST")); \(Self.summary(strangerBlurred, word: "stranger")); "
+                          + "frames blurred each second: guest \(perSecond(guestBlurred)), stranger \(perSecond(strangerBlurred))")
+                }
+            } catch {
+                print("[GlassGuard] guest import check failed: \(error)")
+            } }
+            ImportBlur.joinFrames = true
+            print("[GlassGuard] guest import check: done")
+        }
+    }
+
     /// Developer follow check: writes `frames` pictures as a 30 fps H.264 file (high quality).
-    private static func writeClip(_ url: URL, size: CGSize, frames: Int, context: CIContext, frame: (Int) -> CIImage) throws {
+    nonisolated static func writeClip(_ url: URL, size: CGSize, frames: Int, context: CIContext, frame: (Int) -> CIImage) throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
@@ -697,7 +799,7 @@ final class DirectStreamer: ObservableObject {
     }
 
     /// Developer follow check: steps through two videos together, frame by frame.
-    private static func readTwo(_ a: URL, _ b: URL, each: (Int, CIImage, CIImage) -> Void) throws {
+    nonisolated static func readTwo(_ a: URL, _ b: URL, each: (Int, CIImage, CIImage) -> Void) throws {
         func open(_ url: URL) throws -> (AVAssetReader, AVAssetReaderTrackOutput) {
             let asset = AVURLAsset(url: url)
             guard let track = asset.tracks(withMediaType: .video).first else { throw VideoImportError.unreadable }
