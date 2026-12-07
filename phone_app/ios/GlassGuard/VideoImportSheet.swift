@@ -11,6 +11,7 @@ struct VideoImportSheet: View {
     @State private var selection: PhotosPickerItem?
     @State private var exporting = false
     @State private var output: URL?
+    @State private var looked = 0.0   // how much of the clip has been looked at (0-1)
     @State private var error: String?
 
     var body: some View {
@@ -35,7 +36,11 @@ struct VideoImportSheet: View {
                 .tint(GlassGuardPalette.purple)
                 .disabled(exporting)
                 if exporting {
-                    ProgressView("Blurring video…")
+                    if looked < 1 {
+                        ProgressView("Finding faces and signs… \(Int(looked * 100))%", value: looked)
+                    } else {
+                        ProgressView("Saving blurred video…")
+                    }
                 }
                 if let output {
                     ShareLink(item: output) {
@@ -67,6 +72,7 @@ struct VideoImportSheet: View {
         .onChange(of: selection) { _, item in
             guard let item, !exporting else { return }
             exporting = true
+            looked = 0
             error = nil
             removeOutput()
             let approved = useApprovedGuests
@@ -82,7 +88,14 @@ struct VideoImportSheet: View {
                         throw VideoImportError.unreadable
                     }
                     defer { try? FileManager.default.removeItem(at: clip.url) }
-                    output = try await VideoRedactor.export(clip.url, guests: approved)
+                    var shown = 0
+                    output = try await ImportBlur.export(clip.url, guests: approved) { part in
+                        let percent = Int(part * 100)
+                        guard percent != shown else { return }
+                        shown = percent
+                        Task { @MainActor in looked = part }
+                    }
+                    looked = 1
                 } catch {
                     self.error = error.localizedDescription
                 }
@@ -111,7 +124,7 @@ private struct ImportedClip: Transferable {
     }
 }
 
-private enum VideoImportError: LocalizedError {
+enum VideoImportError: LocalizedError {
     case unreadable, frameRender, exportFailed
 
     var errorDescription: String? {
@@ -119,65 +132,6 @@ private enum VideoImportError: LocalizedError {
         case .unreadable: return "GlassGuard couldn't open this video."
         case .frameRender: return "GlassGuard couldn't process a frame. No video was exported."
         case .exportFailed: return "GlassGuard couldn't export the blurred video."
-        }
-    }
-}
-
-// AVFoundation may request several frames at once. Serialize access to the blur pipeline.
-private final class VideoRedactor: @unchecked Sendable {
-    private let lock = NSLock()
-    private let context = CIContext(options: [.cacheIntermediates: false])
-    private let blur = PhoneBlurPipeline(offline: true)
-
-    private init(guests: [GuestPrint]) {
-        blur.setGuests(guests)
-    }
-
-    private func render(_ request: AVAsynchronousCIImageFilteringRequest) {
-        lock.lock()
-        defer { lock.unlock() }
-        let extent = request.sourceImage.extent.integral
-        var pixels: CVPixelBuffer?
-        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
-        guard CVPixelBufferCreate(nil, Int(extent.width), Int(extent.height),
-                                  kCVPixelFormatType_32BGRA, attributes, &pixels) == kCVReturnSuccess,
-              let pixels else {
-            request.finish(with: VideoImportError.frameRender)
-            return
-        }
-        let source = request.sourceImage.transformed(by: .init(translationX: -extent.minX, y: -extent.minY))
-        context.render(source, to: pixels)
-        guard let frame = blur.process(pixels, presentationTime: request.compositionTime.seconds) else {
-            request.finish(with: VideoImportError.frameRender)
-            return
-        }
-        let result = CIImage(cvPixelBuffer: frame.buffer)
-            .transformed(by: .init(translationX: extent.minX, y: extent.minY))
-        request.finish(with: result, context: context)
-    }
-
-    static func export(_ input: URL, guests: [GuestPrint]) async throws -> URL {
-        let asset = AVURLAsset(url: input)
-        guard try await !asset.loadTracks(withMediaType: .video).isEmpty,
-              let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality),
-              session.supportedFileTypes.contains(.mp4) else { throw VideoImportError.unreadable }
-
-        let redactor = VideoRedactor(guests: guests)
-        session.videoComposition = AVVideoComposition(asset: asset) { request in
-            redactor.render(request)
-        }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let output = folder.appendingPathComponent("GlassGuard Protected.mp4")
-        session.outputURL = output
-        session.outputFileType = .mp4
-        do {
-            await session.export()
-            guard session.status == .completed else { throw session.error ?? VideoImportError.exportFailed }
-            return output
-        } catch {
-            try? FileManager.default.removeItem(at: folder)
-            throw error
         }
     }
 }
