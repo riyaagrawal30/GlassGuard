@@ -8,6 +8,10 @@
 // A box is blurred unless the checker is sure (>= 0.60) it's OTHER: when in doubt, blur.
 // No text is read, so nothing else (shirts, menus, prices) is ever blurred by the Text button.
 //
+// A third, optional model, DemoSigns (tools/sign_model/demo_signs.py), knows only the three signs
+// on our demo street (the Denny's logo, the Taco Bell signs, the Metrobus / Shuttle-UM bus stop). It
+// runs on imported videos only, and its boxes are always blurred (no checker).
+//
 // Without the model files (they stay out of git; train.py builds them) `available` is false and
 // the blur falls back to reading text (SensitiveText.swift).
 
@@ -30,6 +34,9 @@ final class SignFinder {
 
     private let detector: VNCoreMLModel?
     private let checker: VNCoreMLModel?
+    private let demo: VNCoreMLModel?
+    /// The demo model's lowest score to count a box (it only knows three signs, so it can be low).
+    static let demoMinScore: Float = 0.20
     var available: Bool { detector != nil }
 
     struct Found {
@@ -54,6 +61,11 @@ final class SignFinder {
             "confidenceThreshold": MLFeatureValue(double: Double(Self.lowestScore)),
             "iouThreshold": MLFeatureValue(double: 0.5)])
         checker = load("SignChecker")
+        demo = load("DemoSigns")
+        demo?.featureProvider = try? MLDictionaryFeatureProvider(dictionary: [
+            "confidenceThreshold": MLFeatureValue(double: Double(Self.demoMinScore)),
+            "iouThreshold": MLFeatureValue(double: 0.5)])
+        if demo != nil { print("[GlassGuard] signs: demo street signs model loaded (imports)") }
         print("[GlassGuard] signs: " + (detector == nil
             ? "trained sign model missing from this build (tools/sign_model/train.py): Text falls back to reading text"
             : "trained sign detector loaded" + (checker == nil ? " (no checker: every box is blurred)" : " with its checker")))
@@ -65,6 +77,24 @@ final class SignFinder {
         let request = VNCoreMLRequest(model: detector)
         request.imageCropAndScaleOption = .scaleFit   // same letterboxing as in training
         return request
+    }
+
+    /// The demo street's signs model request (nil without the model file).
+    func makeDemoRequest() -> VNCoreMLRequest? {
+        guard let demo else { return nil }
+        let request = VNCoreMLRequest(model: demo)
+        request.imageCropAndScaleOption = .scaleFit
+        return request
+    }
+
+    /// The demo signs in `request`'s results: pixels, origin bottom-left, with their kind and score.
+    func demoSigns(from request: VNCoreMLRequest, image: CIImage) -> [(box: CGRect, kind: String, score: Float)] {
+        let extent = image.extent
+        return (request.results as? [VNRecognizedObjectObservation] ?? [])
+            .filter { $0.confidence >= Self.demoMinScore }
+            .map { (VNImageRectForNormalizedRect($0.boundingBox, Int(extent.width), Int(extent.height))
+                        .offsetBy(dx: extent.minX, dy: extent.minY),
+                    $0.labels.first?.identifier ?? "demo", $0.confidence) }
     }
 
     /// The signs in `request`'s results (after it ran on `image`), each checked close up.

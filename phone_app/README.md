@@ -173,6 +173,20 @@ Import time was 13–16 s for a 10 s clip at first; it rose to about a minute as
 
 **Still not caught: far building names.** The sign model doesn't find building lettering like the library's, so only the careful reader can, and at that size in a 1440×1920 clip it can't read it. Tried and dropped, since neither helped this: the sign models and the reader also looking at four overlapping pieces of each frame (2–4 times slower), and a lower smallest-text setting for the reader. The fix is training the sign model on far building names.
 
+**Demo street signs (Dec 7).** For the demo clip, a third small model, `DemoSigns`, knows just the three signs on the street we film: the Denny's logo, the Taco Bell signs (building and pole), and the Metrobus / Shuttle-UM bus stop sign. It runs on imported videos only, and its boxes are always blurred (no checker). One sighting is enough, gaps of up to 2.5 s are bridged, and the blur starts 0.6 s before the first sighting and lasts 0.6 s after the last. It was fine-tuned from our sign detector on 9 phone photos of those signs (boxes drawn by hand), cut into about 670 training pictures at different sizes and lighting. Rebuild it with `.venv-signs/bin/python phone_app/ios/tools/sign_model/demo_signs.py --holdout` (about 25 min on an M4 Pro). Trained without 3 of the photos (one far view per sign) and tested on them, it found all three signs with no wrong boxes. It is not a general sign finder: other restaurants and stops still rely on the main sign model.
+
+Checked on the iPhone 18 Pro (`-glassguard-follow-check … quick`): each photo played as an 8 s 1440×1920 glasses-like clip (head turning, zoom, focus and light changing, noise), then imported. The clips come from the training photos, so they test the moving, blurring and joining up, not new views; the held-out test above covers new views.
+
+| Sign (photo, picture's share of the frame width) | A blur box covers the whole sign |
+|---|---|
+| Taco Bell building, far (p6, 100% and 60%) | 240 of 240 frames, both |
+| Taco Bell building (p3, p4, p10; 62%) | 240 of 240 frames |
+| Taco Bell pole sign, new and worn (p10, p7; 62%) | 240 of 240 frames |
+| Bus stop, near and far (p8 62%; p9 100% and 50%) | 240 of 240 frames |
+| Denny's logo (p2, p4 62%; p5, p10 100%) | 240 of 240 frames |
+
+The detail measure (fine detail halved inside the sign) said 68–95% for the small Denny's logos even though the box always covered them: on a box about 60 px tall, the mosaic's own tile edges count as detail. Imports took 10–31 s per 8 s clip.
+
 ## Guest recognition (who is NOT blurred)
 
 When guests were scanned, every face found in a frame is also checked against them (`GuestRecognition.swift`):
@@ -264,7 +278,7 @@ With **Save a copy** on:
 | `SensitiveText.swift` | Decides which lines of text to blur: plates, street signs and building names; everything else stays clear. |
 | `PlateDetector.swift` | Finds license plates by how they look with a YOLOv8 model (Core ML). |
 | `PlatesYOLO.mlpackage` (not in git) | The plate model, made by `ios/tools/make_plate_model.py`. |
-| `SignFinder.swift` | The Text filter's trained models: the sign finder (boxes) and the checker (close-up look at each box). |
+| `SignFinder.swift` | The Text filter's trained models: the sign finder (boxes) and the checker (close-up look at each box), plus the demo street's signs model (imports only). |
 | `SignDetector.mlpackage`, `SignChecker.mlpackage` (not in git) | Our trained sign models, made by `ios/tools/sign_model/train.py`. |
 | `DataSessions.swift` | Record only: session folders, `session.json`, the session log form, .zip export. |
 | `HideAndGuests.swift` | The two Hide buttons (People, Text) and the guest face scan (a quick burst of 5 pictures → faceprints), with guests kept in memory only. |
@@ -331,6 +345,6 @@ xcrun devicectl device process launch --console --terminate-existing --device <i
 | `-glassguard-faceid-check [s]` | Front camera: scans the first face it sees as Guest 1, then for s seconds (default 40) logs every 2 s how many faces were shown vs. blurred and their similarity to the guest. Show it someone else to test a stranger. Nothing is saved; the guest is deleted at the end |
 | `-glassguard-record`, `-glassguard-flip-after <s>`, `-glassguard-stop-after <s>` | Save a copy, flip the camera after N seconds, stop after N seconds |
 | `-glassguard-no-mic` | Stream without sound (to compare against a stream with sound) |
-| `-glassguard-follow-check <file> <x> <y> <w> <h>` | Plays a picture copied into the app's Documents (`xcrun devicectl device copy to … --domain-type appDataContainer`) as a 10 s moving clip through the live blur (with and without steady boxes), then writes it as a landscape clip and a 1440×1920 glasses-like one (optional 7th value: the picture's share of its width, default 0.62) and imports both (old way and joined up), and logs how often the area x,y,w,h (pixels, from the top left) is blurred |
+| `-glassguard-follow-check <file> <x> <y> <w> <h>` | Plays a picture copied into the app's Documents (`xcrun devicectl device copy to … --domain-type appDataContainer`) as a 10 s moving clip through the live blur (with and without steady boxes), then writes it as a landscape clip and a 1440×1920 glasses-like one (optional 7th value: the picture's share of its width, default 0.62) and imports both (old way and joined up), and logs how often the area x,y,w,h (pixels, from the top left) is blurred; an 8th value `quick` runs only the glasses clip, imported and joined up |
 | `-glassguard-guest-import-check <guest folder> <stranger folder>` | Photo folders in Documents (13+ photos of the guest, 8+ of a stranger, e.g. from `data/faces/lfw/photos/`): scans the guest from 5, imports a clip of the rest beside the stranger, near and far, and logs how often each is blurred |
 | `-glassguard-scan-restart-check` | Cancels a guest scan after 0.6 s and scans again at once; logs that the first stopped and the second finished (didn't hang) |
