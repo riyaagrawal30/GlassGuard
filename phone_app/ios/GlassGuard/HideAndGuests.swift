@@ -282,13 +282,14 @@ struct GuestScanPanel: View {
     @State private var message = "Point the camera at the guest's face, then tap Scan."
     @State private var agreed = false
     @State private var scanning = false
+    @State private var scanTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 10) {
             HStack {
                 Text("Scan a guest").font(.headline)
                 Spacer()
-                Button("Cancel", action: onClose)
+                Button("Cancel") { stopScan(); onClose() }
             }
             HStack(spacing: 12) {
                 if let found {
@@ -302,14 +303,14 @@ struct GuestScanPanel: View {
                 Toggle("This person agreed to appear on stream without blur", isOn: $agreed).font(.footnote)
                 HStack {
                     Button("Retake") {
-                        ScanProgress.shared.reset()
+                        stopScan()
                         self.found = nil
                         prints = []
                         agreed = false
                         message = "Point the camera at the guest's face, then tap Scan."
                     }
                     .buttonStyle(.bordered)
-                    Button("Add guest") { guests.add(found, prints: prints); onClose() }
+                    Button("Add guest") { guests.add(found, prints: prints); stopScan(); onClose() }
                         .buttonStyle(.borderedProminent).disabled(!agreed)
                 }
             } else {
@@ -322,18 +323,33 @@ struct GuestScanPanel: View {
                  + "The face and its faceprint are kept in memory only, never saved, and deleted when the live stream ends.")
                 .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
+        .onAppear { ScanProgress.shared.reset() }
+        .onDisappear { stopScan() }   // closed any other way (the stream ended, the source changed)
+    }
+
+    /// Stops a scan still taking pictures and clears the ring, so the next scan starts fresh. (A
+    /// cancelled scan used to keep going in the background, moving the ring and taking the camera's
+    /// pictures from the next scan.)
+    private func stopScan() {
+        scanTask?.cancel()
+        scanTask = nil
+        scanning = false
+        ScanProgress.shared.reset()
     }
 
     /// A quick burst of pictures (see GuestScan.capture), shown as the ring on the camera view.
     private func scan() {
+        scanTask?.cancel()
         scanning = true
         let ring = ScanProgress.shared
         ring.start()
-        Task {
+        scanTask = Task {
             let result = await GuestScan.capture(camera: direct.camera,
                                                  onPrompt: { prompt in message = prompt },
                                                  onProgress: { ring.advance(to: $0) })
+            guard !Task.isCancelled else { return }   // Cancel or Retake: this scan's result is dropped
             scanning = false
+            scanTask = nil
             switch result {
             case let .failure(problem):
                 message = problem
@@ -371,12 +387,14 @@ enum GuestScan {
         var tries = 0, lastProblem = ""
         if let onPrompt { await onPrompt("Face the camera and slowly turn your head a little left and right.") }
         while prints.count < pictures {
+            if Task.isCancelled { return .failure("Cancelled.") }
             tries += 1
             if tries > pictures + 6 { return .failure(lastProblem) }
             if tries > 1 { try? await Task.sleep(nanoseconds: 250_000_000) }
             guard let image = await withCheckedContinuation({ done in camera.snapshot { done.resume(returning: $0) } }) else {
-                return .failure("Couldn't get a picture. Try again.")
+                return .failure("The camera isn't sending pictures. Wait a moment and scan again.")
             }
+            if Task.isCancelled { return .failure("Cancelled.") }
             let found = await Task.detached { () -> (count: Int, faceprint: [Float]?, crop: CGImage?) in
                 let request = VNDetectFaceLandmarksRequest()
                 try? VNImageRequestHandler(cgImage: image).perform([request])
@@ -396,6 +414,7 @@ enum GuestScan {
                                                : "The face is too small or turned away. Move closer and face the camera."
                 continue
             }
+            if Task.isCancelled { return .failure("Cancelled.") }
             prints.append(faceprint)
             if let onProgress { await onProgress(Double(prints.count) / Double(pictures)) }
             if thumbnail == nil { thumbnail = found.crop.map { UIImage(cgImage: $0) } }
