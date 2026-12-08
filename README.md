@@ -183,7 +183,20 @@ Each person explains their own part in `NOTES.md`.
 
 ## Setup and run
 
-### Laptop (Python 3)
+**What you need**
+- **iPhone app (the main demo):** a Mac with a recent Xcode, an iPhone on iOS 17 or newer with its cable, and a free Apple ID.
+- **Laptop route:** Python 3.12 or newer (we used 3.12 and 3.14). To stream from the laptop you also need ffmpeg (`brew install ffmpeg`).
+- **To go live:** a Twitch account and its **stream key**. Neither route needs one to try the blur: the app's preview and imports, the laptop's `preview` and dashboard all work without a key.
+
+### Your Twitch stream key
+
+Get it at **dashboard.twitch.tv → Settings → Stream → Primary Stream key → Copy**. Treat it like a password: anyone with it can stream to your channel. It never goes in git, a screenshot or a chat.
+- **iPhone app:** paste it in the app, under **⚙︎ Stream settings** (top right of the Stream tab) → **Twitch stream key**. It's kept in the iPhone's Keychain, never shown or logged, and only ever sent to Twitch. If none is saved, **Go live** opens that sheet first.
+- **Laptop:** put it in `.env` as `STREAM_KEY=` (steps below).
+- **Try it privately first:** pick **Private test** before **Go live** in the app (on the laptop, leave the dashboard's **Test mode** box ticked, which it is by default). The video reaches Twitch, but nobody can watch it, so you can check that it works without broadcasting.
+- **Lower delay (optional):** dashboard.twitch.tv → Settings → Stream → **Latency mode: Low latency** (about 2–3 s instead of 5–10 s).
+
+### Laptop (Python 3.12+)
 
 ```bash
 python3 -m venv .venv
@@ -191,6 +204,13 @@ source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env   # then fill in your own values; never commit .env
 ```
+
+What goes in `.env`:
+- `STREAM_PLATFORM=twitch` (or `kick`)
+- `STREAM_KEY=` your stream key (see above)
+- `RTMP_URL=` leave empty for Twitch (the default `rtmp://live.twitch.tv/app` is used); for Kick, paste the full Stream URL from Kick's dashboard.
+
+Streaming from the laptop also needs ffmpeg: `brew install ffmpeg`. Everything else on this page runs without it.
 
 Model weights (git-ignored) go in `models/`:
 
@@ -220,23 +240,50 @@ python -m server.fake_phone             # (second terminal) feed it test frames
 
 ### iPhone app
 
-Needs a Mac with Xcode, an iPhone and a free Apple ID.
+Needs a Mac with Xcode, an iPhone on iOS 17 or newer and a free Apple ID.
+
+**1. Get the model files.** They're too big for git, so they're attached to a GitHub Release instead (about 85 MB): `SFace`, `PlatesYOLO`, `SignDetector`, `SignChecker`, plus `DemoSigns` and `DemoPlate`, which only know our demo street. From the repository folder:
+
+```bash
+curl -fL -o /tmp/GlassGuard-models.zip \
+  https://github.com/riyaagrawal30/GlassGuard/releases/download/models-v1/GlassGuard-models.zip
+unzip -o /tmp/GlassGuard-models.zip -d phone_app/ios/GlassGuard/
+```
+
+Or download `GlassGuard-models.zip` by hand from the repository's **Releases** page and unzip it into `phone_app/ios/GlassGuard/`. That folder should then hold six `.mlpackage` folders next to the `.swift` files. Xcode picks them up by itself.
+
+Without the models the app still builds and runs, but it isn't the app we demo. It falls back safely:
+- guests can't be recognized, so every face is blurred;
+- the text filter falls back to reading text.
+
+(Rebuilding the models yourself is possible but slow: see the commands at the top of each script in `phone_app/ios/tools/`. The sign models need the Open Images photos and about 3.5 hours of training on an M-series Mac.)
+
+**2. Open the project and sign it with your own Apple ID.**
 
 ```bash
 open phone_app/ios/GlassGuard.xcodeproj
 ```
 
-Set your own Team under Signing & Capabilities, pick your iPhone and press Run. The models (`SFace`, `PlatesYOLO`, `SignDetector`, `SignChecker`) are git-ignored. Build them with the scripts in `phone_app/ios/tools/`; the commands are at the top of each file.
+1. Xcode → Settings → Accounts: add your Apple ID if it isn't there.
+2. Select the **GlassGuard** target → **Signing & Capabilities** → **Team**: your Personal Team.
+3. Change **Bundle Identifier** to something of your own, e.g. `com.yourname.glassguard`. The one in the project belongs to our team, so Xcode refuses it for anyone else.
 
-Without the models the app still runs, falling back safely:
-- guests can't be recognized, so every face is blurred;
-- the text filter falls back to reading text.
+**3. Run it on your iPhone.**
+1. Plug the iPhone in and tap **Trust**.
+2. On the iPhone, turn on **Settings → Privacy & Security → Developer Mode** (it restarts).
+3. In Xcode, pick your iPhone at the top and press **Run** (⌘R).
+4. The first time, iOS blocks the app: on the iPhone go to **Settings → General → VPN & Device Management → your Apple ID → Trust**, then press Run again.
+5. Allow the camera (and the microphone, for sound on streams).
+
+**4. Use it.**
+- **Without a stream key:** the Stream tab's preview shows the blur live, and **Import video** (also on the Stream tab) makes a blurred copy of any clip in Photos.
+- **Going live:** add your stream key (see "Your Twitch stream key" above), choose **Private test** or **Live on Twitch**, and press **Go live**.
 
 Full instructions, developer self-tests and troubleshooting are in `phone_app/README.md`.
 
 ### Reproduce the participant classifier results
 
-AVA-ActiveSpeaker annotations go in `data/ava_activespeaker/` (download commands in the description of PR #10). Then:
+AVA-ActiveSpeaker annotations go in `data/ava_activespeaker/` (download commands in the description of [PR #10](https://github.com/riyaagrawal30/GlassGuard/pull/10)). Then:
 
 ```bash
 python -m eval.make_splits              # video-level train / val / test / real_test
