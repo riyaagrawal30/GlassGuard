@@ -168,7 +168,7 @@ On the phone:
   - sound (names or addresses said out loud are heard);
   - screens;
   - location clues other than signs and plates.
-- **Licences:** Ultralytics YOLOv8 is AGPL-3.0, which is fine for a class project. Check it before any other use.
+- **Licences:** Ultralytics YOLOv8 is AGPL-3.0, which is fine for a class project, but maybe not for larger projects.
 
 ## Team contributions
 
