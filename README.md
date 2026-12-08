@@ -242,7 +242,7 @@ python -m server.fake_phone             # (second terminal) feed it test frames
 
 Needs a Mac with Xcode, an iPhone on iOS 17 or newer and a free Apple ID.
 
-**1. Get the model files.** They're too big for git, so they're attached to a GitHub Release instead (about 85 MB): `SFace`, `PlatesYOLO`, `SignDetector`, `SignChecker`, plus `DemoSigns` and `DemoPlate`, which only know our demo street. From the repository folder:
+**1. Get the model files.** They're too big for git, so they're attached to a GitHub Release instead (about 85 MB): `SFace`, `PlatesYOLO`, `SignDetector` and `SignChecker`. From the repository folder:
 
 ```bash
 curl -fL -o /tmp/GlassGuard-models.zip \
@@ -250,7 +250,7 @@ curl -fL -o /tmp/GlassGuard-models.zip \
 unzip -o /tmp/GlassGuard-models.zip -d phone_app/ios/GlassGuard/
 ```
 
-Or download `GlassGuard-models.zip` by hand from the repository's **Releases** page and unzip it into `phone_app/ios/GlassGuard/`. That folder should then hold six `.mlpackage` folders next to the `.swift` files. Xcode picks them up by itself.
+Or download `GlassGuard-models.zip` by hand from the repository's **Releases** page and unzip it into `phone_app/ios/GlassGuard/`. That folder should then hold the `.mlpackage` folders next to the `.swift` files. Xcode picks them up by itself.
 
 Without the models the app still builds and runs, but it isn't the app we demo. It falls back safely:
 - guests can't be recognized, so every face is blurred;
