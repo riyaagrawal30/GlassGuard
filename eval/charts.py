@@ -9,6 +9,7 @@ Thresholds are fixed from val (0.55 = chosen, lowest leak with F1 >= baseline; 0
 so running this on test or real_test only reports, it never re-tunes.
 
 Run from the repo root:  python -m eval.charts --split val
+Add --dark for the same figures on a dark background (for the dark slides): <split>_<name>_dark.png
 
 Owner: Data and evaluation lead.
 """
@@ -35,6 +36,19 @@ SURFACE, TEXT, TEXT_2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
 GRID, AXIS = "#e1e0d9", "#c3c2b7"
 BLUE, ORANGE = "#2a78d6", "#eb6834"
 BLUES = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95"]
+INK_FLIP = 0.55  # confusion cells above this share get dark-background ink instead of text ink
+SUFFIX = ""
+
+# Same palette stepped for a dark background (--dark), for the dark demo-day slides.
+# The second series ("ORANGE" in light mode) is the slide-deck purple here; it passes the
+# colorblind check against the blue, and every purple bar carries its value label.
+DARK = {
+    "SURFACE": "#1a1a19", "TEXT": "#f0efec", "TEXT_2": "#c3c2b7", "MUTED": "#898781",
+    "GRID": "#2f2f2d", "AXIS": "#4a4a47", "BLUE": "#3987e5", "ORANGE": "#8b33d9",
+    "BLUES": ["#1c2a3d", "#1d3a5e", "#224f84", "#2a66ad", "#3987e5", "#6da7ec"],
+    "INK_FLIP": 0.7,
+    "SUFFIX": "_dark",
+}
 
 
 def style(ax):
@@ -57,7 +71,7 @@ def new_figure(width=8, height=4.5):
 
 def save(fig, split, name):
     FIGURES.mkdir(exist_ok=True)
-    path = FIGURES / f"{split}_{name}.png"
+    path = FIGURES / f"{split}_{name}{SUFFIX}.png"
     fig.tight_layout()
     fig.savefig(path, facecolor=SURFACE)
     plt.close(fig)
@@ -130,7 +144,7 @@ def confusion(split, is_guest, p_guest, threshold):
     names = [["guest kept clear", "guest blurred (over-blur)"], ["bystander LEAKED", "bystander blurred"]]
     for i in range(2):
         for j in range(2):
-            ink = SURFACE if shares[i, j] > 0.55 else TEXT
+            ink = SURFACE if shares[i, j] > INK_FLIP else TEXT
             ax.text(j, i - 0.12, f"{shares[i, j]:.0%}", ha="center", va="center", fontsize=18, fontweight="bold", color=ink)
             ax.text(j, i + 0.12, f"{counts[i, j]:,} tracks", ha="center", va="center", fontsize=10, color=ink)
             ax.text(j, i + 0.3, names[i][j], ha="center", va="center", fontsize=9, color=ink)
@@ -160,7 +174,10 @@ def features(split, model, top=8):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--split", default="val", choices=["train", "val", "test", "real_test"])
+    parser.add_argument("--dark", action="store_true", help="dark background, saved as <split>_<name>_dark.png")
     args = parser.parse_args()
+    if args.dark:
+        globals().update(DARK)
 
     rows = load_split(args.split)
     is_guest = track_labels(rows)
