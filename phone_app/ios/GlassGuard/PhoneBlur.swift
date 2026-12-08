@@ -161,14 +161,10 @@ final class PhoneBlurPipeline {
         text.minimumTextHeight = 0.012   // small, far-away plates and signs too
         // With the trained sign model, it runs instead of the text reader.
         let signs = hideText ? SignFinder.shared.makeRequest() : nil
-        // Imports also look for the demo street's three signs (SignFinder.swift), in the same pass.
-        let demo = hideText && offline ? SignFinder.shared.makeDemoRequest() : nil
-        importDemo = []
         var guestBoxes: [CGRect] = []
         var requests: [VNRequest] = []
         if hideFaces { requests.append(faces) }
         if hideText { requests.append(signs ?? text) }
-        if let demo { requests.append(demo) }
         if !requests.isEmpty {
             do {
                 try VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform(requests)
@@ -202,11 +198,6 @@ final class PhoneBlurPipeline {
                         textBoxes = try sensitiveText(text.results ?? [], pixels: pixels, image: image, now: start)
                         stage("plates + rules", since: t)
                     }
-                }
-                if let demo {
-                    importDemo = SignFinder.shared.demoSigns(from: demo, image: image)
-                        .map { $0.box.insetBy(dx: -$0.box.width * textMargin, dy: -$0.box.height * textMargin) }
-                    if logText, !importDemo.isEmpty { print("[GlassGuard] demo signs: \(importDemo.count) at \(String(format: "%.2f", time)) s") }
                 }
                 if hideFaces {
                     // Prefer the full-frame observations, which also carry guest identity.
@@ -253,11 +244,8 @@ final class PhoneBlurPipeline {
         let guesses = (0..<faces.count).map { $0 < importGuesses.count ? importGuesses[$0] : (guest: nil, checked: false) }
         return ImportBlur.Frame(time: time, size: image.extent.size, faces: faces,
                                 faceGuest: guesses.map(\.guest), faceChecked: guesses.map(\.checked),
-                                text: found.filter { !$0.isFace }.map(\.box), demo: importDemo, failed: status != "ok")
+                                text: found.filter { !$0.isFace }.map(\.box), failed: status != "ok")
     }
-
-    /// Imports: the demo street's signs found in the last frame (with margin).
-    private var importDemo: [CGRect] = []
 
     /// Imports: for each whole-frame face of the last frame, the guest it matched (nil: none) and
     /// whether it could be checked at all (big enough, one of the 4 biggest, a faceprint made).

@@ -32,7 +32,6 @@ enum ImportBlur {
         var faceGuest: [Int?] = []      // per face: the guest it matched in this frame, if any
         var faceChecked: [Bool] = []    // per face: whether it could be checked against the guests
         var text: [CGRect]        // plates, street signs, building names
-        var demo: [CGRect] = []   // the demo street's signs (DemoSigns model); joined up into `text`
         var failed: Bool          // a detector failed: the whole frame is blurred
     }
 
@@ -47,9 +46,6 @@ enum ImportBlur {
     /// Plates and signs: two sightings (no one-frame strays), gaps of up to 1.2 s bridged (a turn of
     /// the head, motion blur), and blurred from half a second before they're first found.
     static let text = Joining(sightings: 2, gap: 1.2, before: 0.5, after: 0.5)
-    /// The demo street's signs (Denny's, Taco Bell, bus stop): known signs that must stay blurred, so
-    /// one sighting is enough and gaps of up to 2.5 s (the head turning away and back) are bridged.
-    static let demoSigns = Joining(sightings: 1, gap: 2.5, before: 0.6, after: 0.6)
     /// Developer comparison only (-glassguard-follow-check): off = each frame's own boxes, the old way.
     static var joinFrames = true
     /// Developer follow check: the last import's planned boxes.
@@ -154,7 +150,6 @@ enum ImportBlur {
             for i in out.indices {
                 out[i].faces = frames[i].faces.indices.filter { frames[i].faceGuest.count <= $0 || frames[i].faceGuest[$0] == nil }
                     .map { frames[i].faces[$0] }
-                out[i].text = frames[i].text + frames[i].demo
             }
             return out
         }
@@ -162,10 +157,9 @@ enum ImportBlur {
         let guestTracks = faceTracks.filter { isGuest($0, frames) }.count
         let faceBoxes = fill(faceTracks.filter { !isGuest($0, frames) }, frames, faces)
         let textBoxes = fill(link(frames, \.text, text, merge: true), frames, text)
-        let demoBoxes = fill(link(frames, \.demo, demoSigns, merge: true), frames, demoSigns)
         for i in out.indices {
             out[i].faces = faceBoxes[i]
-            out[i].text = textBoxes[i] + demoBoxes[i]
+            out[i].text = textBoxes[i]
         }
         if frames.contains(where: { $0.faceChecked.contains(true) }) {
             print("[GlassGuard] import: \(faceTracks.count) faces through the clip, \(guestTracks) of them guests (left clear)")

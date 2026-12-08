@@ -524,7 +524,7 @@ final class DirectStreamer: ObservableObject {
     /// first without following read building names (a reading's boxes last 1 s), then with it.
     /// `sign` is the sign's place in the picture (pixels, origin top-left); logs how many frames
     /// had it blurred.
-    func runFollowCheck(path: String, sign: CGRect, glassesWidth: Double = 0.62, quick: Bool = false) {
+    func runFollowCheck(path: String, sign: CGRect, glassesWidth: Double = 0.62) {
         guard let source = CIImage(contentsOf: URL(fileURLWithPath: path)) else {
             print("[GlassGuard] follow check: can't open \(path)"); return
         }
@@ -581,7 +581,7 @@ final class DirectStreamer: ObservableObject {
             CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                                                kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720,
                                                kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &pool)
-            for following in quick ? [] : [false, true] {   // quick: imports only
+            for following in [false, true] {
                 let blur = PhoneBlurPipeline()
                 blur.hideFaces = false; blur.hideText = true; blur.followTextOn = following
                 var blurred: [Bool?] = []
@@ -606,7 +606,7 @@ final class DirectStreamer: ObservableObject {
             // Imported: each clip written to a video file, imported the way the Import video screen does
             // it, and the result compared frame by frame with the file that went in.
             Task {
-                for glasses in quick ? [true] : [false, true] {
+                for glasses in [false, true] {
                     let name = glasses ? "glasses clip (1440x1920, picture \(Int(glassesWidth * 100))% wide, head turns)" : "landscape clip"
                     let frames = glasses ? 240 : 300
                     do {
@@ -614,13 +614,12 @@ final class DirectStreamer: ObservableObject {
                         let clip = FileManager.default.temporaryDirectory.appendingPathComponent("follow-check-\(UUID().uuidString).mp4")
                         try Self.writeClip(clip, size: size, frames: frames, context: context) { clipFrame($0, glasses: glasses).image }
                         defer { try? FileManager.default.removeItem(at: clip) }
-                        for (way, join) in quick ? [("joined up", true)] : [("old: each frame on its own", false), ("joined up", true)] {
+                        for (way, join) in [("old: each frame on its own", false), ("joined up", true)] {
                             ImportBlur.joinFrames = join
                             let start = CACurrentMediaTime()
                             let out = try await ImportBlur.export(clip, guests: [], signsOnly: true)
                             let took = CACurrentMediaTime() - start
                             var blurred: [Bool?] = []
-                            var covered = 0, counted = 0   // frames where a planned box covers the whole sign
                             var misses: [String] = []
                             let plan = ImportBlur.lastPlan
                             try Self.readTwo(clip, out) { n, input, output in
@@ -628,10 +627,6 @@ final class DirectStreamer: ObservableObject {
                                 guard target.width > 12, target.height > 8 else { blurred.append(nil); return }
                                 let was = detail(input, target), now = detail(output, target)
                                 blurred.append(now * 2 < was)
-                                if n < plan.count {
-                                    counted += 1
-                                    if plan[n].failed || plan[n].text.contains(where: { $0.contains(target) }) { covered += 1 }
-                                }
                                 // Where the boxes were in the first few frames the sign wasn't blurred.
                                 if now * 2 >= was, misses.count < 6, n < plan.count {
                                     func r(_ b: CGRect) -> String { "x\(Int(b.minX))-\(Int(b.maxX)) y\(Int(b.minY))-\(Int(b.maxY))" }
@@ -640,8 +635,7 @@ final class DirectStreamer: ObservableObject {
                             }
                             if join { misses.forEach { print("[GlassGuard] follow check miss: \($0)") } }
                             try? FileManager.default.removeItem(at: out.deletingLastPathComponent())
-                            print("[GlassGuard] follow check (\(name), import, \(way), \(String(format: "%.0f", took)) s): \(summary(blurred)); "
-                                  + "a blur box covers the whole sign in \(covered) of \(counted) frames")
+                            print("[GlassGuard] follow check (\(name), import, \(way), \(String(format: "%.0f", took)) s): \(summary(blurred))")
                         }
                     } catch {
                         print("[GlassGuard] follow check (\(name), import): failed: \(error)")
