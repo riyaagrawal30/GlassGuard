@@ -3,7 +3,7 @@
 A privacy layer for IRL streamers. GlassGuard blurs what should not be broadcast (bystanders' faces, license plates, street signs and building names that give away the location) **before** the video reaches Twitch, so viewers never see the raw picture.
 
 UMD App Dev Club ML Bootcamp final project, Fall 2026. Demo day: Tue Dec 8, 7 pm, PHY 4221.
-Team: Aryan Thind, Riya Agrawal, Vijnna, Yuxuan (Louie) Xie.
+Team: Riya Agrawal, Aryan Thind, Yuxuan (Louie) Xie, Vijnna Appasani.
 
 ## The problem and who it's for
 
@@ -174,10 +174,10 @@ On the phone:
 
 | Who | Role | Built |
 |---|---|---|
-| **Aryan Thind** | Streaming and glasses lead | Live pipeline and fail-closed gate, FastAPI server, dashboard. iPhone app: direct Twitch streaming (H.264/AAC encoders, RTMPS client), on-phone blur, guest recognition with SFace and the LFW test, sign model training (rounds 1–4), video import, sound. |
-| **Riya Agrawal** | Text, plates and screens lead | Pretrained text (PP-OCRv3), plate (YOLOv8) and screen (YOLOv8n) detectors. iPhone app: softer face-blur edges, far-away face blurring alongside guests, guided guest scan, video import with guest recognition, sharing blurred videos. |
-| **Vijnna** | Faces and tracking lead | iPhone app product and interface design: the GlassGuard logo and colour palette, the custom tab bar, the Privacy filters and Approved guests panels on the Stream tab, the camera-source picker, and the redesigned Recordings tab (protected vs. original versions, export and delete, VoiceOver labels). Faces and tracking design for the laptop pipeline. Presents the full stack on demo day, including how the stream reaches Twitch. |
-| **Yuxuan (Louie) Xie** | Data and evaluation lead | Repository skeleton and the `detect(frame)` interface, video-level splits, track loader, largest-face baseline, XGBoost participant classifier, leak / over-blur metrics, result charts, YuNet tracking tool and the hand-labelled real-world test set. |
+| **Riya Agrawal** | ML model developer: facial recognition of bystanders vs. guests | Guest recognition in the iPhone app: SFace faceprints matched against the approved guests' scans, the guided guest scan, far-away face blurring alongside guests, guest recognition in imported videos, softer face-blur edges, sharing blurred videos. Also the pretrained text (PP-OCRv3), plate (YOLOv8) and screen (YOLOv8n) detectors on the laptop. |
+| **Aryan Thind** | ML model developer: text detection and blurring | The text filter: our fine-tuned YOLOv8 sign finder and checker (rounds 1–4, Open Images auto-labelled by OWLv2 plus synthetic signs), the pretrained plate model on the phone, Apple's text reader for building names, steady text boxes from frame to frame, and blurring them on the phone. |
+| **Yuxuan (Louie) Xie** | ML model developer: facial blurring and evaluation | Face blurring with Apple Vision (six zoomed-in pieces for far-away faces, 0.5 s hold, 30% margins). Evaluation: repository skeleton and the `detect(frame)` interface, video-level splits, track loader, largest-face baseline, XGBoost participant classifier, leak / over-blur metrics, result charts, YuNet tracking tool and the hand-labelled real-world test set. |
+| **Vijnna Appasani** | Full-stack engineer | The iPhone app end to end: product and interface design (logo, colour palette, tab bar, the Privacy filters and Approved guests panels, the camera-source picker, the Recordings tab), how the stream gets from the phone to Twitch, and the laptop server and dashboard. Presents the full stack on demo day. |
 
 Each person explains their own part in `NOTES.md`.
 
