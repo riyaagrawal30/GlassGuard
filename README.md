@@ -54,19 +54,19 @@ def detect(frame):
 
 ## Models
 
-| Model | Job | Trained by us? | Data | Runs on |
+| Model | Job | How we built it | Data | Runs on |
 |---|---|---|---|---|
-| Apple Vision face detector | Find faces | No, pretrained (Apple) | – | iPhone |
-| SFace (OpenCV model zoo) | Recognize scanned guests (128-number faceprint) | No, pretrained; converted to Core ML; threshold chosen on LFW | LFW (testing only) | iPhone |
-| **SignDetector** (YOLOv8s) | Find plates, street-name signs and building-name signs | **Yes, fine-tuned** (4 rounds) | Open Images V7, auto-labelled by OWLv2, plus synthetic signs | iPhone |
-| **SignChecker** (YOLOv8n-cls) | Close-up second look at each box; vetoes look-alikes (stop signs, posters, shirts) | **Yes, fine-tuned** | Crops from the same photos | iPhone |
-| License plate YOLOv8 | Find plates | No, pretrained (Hugging Face `ml-debi`) | – | iPhone + laptop |
-| Apple Vision text reader | Read building names the sign model misses (every 0.6 s) | No, pretrained | – | iPhone |
-| YOLOv8n (COCO) | Find phones, laptops and TVs (classes 62, 63, 67) | No, pretrained | – | Laptop |
-| PP-OCRv3 | Find text regions | No, pretrained | – | Laptop |
-| **Participant classifier** (XGBoost) | Guest or bystander, from a face track's boxes | **Yes, from scratch** | AVA-ActiveSpeaker | Offline (not live yet) |
-| OWLv2 | Auto-label sign training photos (too slow for the phone) | No, pretrained teacher | – | Mac, training only |
-| YuNet | Find faces in the real-world test clips, for hand labelling | No, pretrained | – | Mac, evaluation only |
+| **Participant classifier** (XGBoost) | Guest or bystander, from a face track's boxes | **Trained from scratch** on 16 track features; threshold tuned for the lowest leak rate | AVA-ActiveSpeaker | Offline (not live yet) |
+| **SignDetector** (YOLOv8s) | Find plates, street-name signs and building-name signs | **Fine-tuned**, 4 rounds | Open Images V7, auto-labelled by OWLv2, plus synthetic signs | iPhone |
+| **SignChecker** (YOLOv8n-cls) | Close-up second look at each box; vetoes look-alikes (stop signs, posters, shirts) | **Fine-tuned** | Crops from the same photos | iPhone |
+| SFace (OpenCV model zoo) | Recognize scanned guests (128-number faceprint) | Pretrained; converted to Core ML, face alignment written for the app, threshold tuned on LFW | LFW (testing only) | iPhone |
+| Apple Vision face detector | Find faces | Pretrained; 6 zoomed-in tiles for far-away faces, 0.5 s hold, 30% margins | – | iPhone |
+| License plate YOLOv8 | Find plates | Pretrained (Hugging Face `ml-debi`); converted to Core ML for the phone | – | iPhone + laptop |
+| Apple Vision text reader | Read building names the sign model misses (every 0.6 s) | Pretrained; also sorted the sign model's training labels | – | iPhone |
+| YOLOv8n (COCO) | Find phones, laptops and TVs | Pretrained; limited to COCO classes 62, 63 and 67 | – | Laptop |
+| PP-OCRv3 | Find text regions | Pretrained; run through OpenCV's text detector | – | Laptop |
+| OWLv2 | Auto-label sign training photos (too slow for the phone) | Pretrained teacher that labelled our sign model's training data | – | Mac, training only |
+| YuNet | Find faces in the real-world test clips, for hand labelling | Pretrained; paired with our tracker to build `real_test` | – | Mac, evaluation only |
 
 ## Data and splits
 
