@@ -242,7 +242,7 @@ python -m server.fake_phone             # (second terminal) feed it test frames
 
 Needs a Mac with Xcode, an iPhone on iOS 17 or newer and a free Apple ID.
 
-**1. Get the model files.** They're too big for git, so they're attached to a GitHub Release instead (about 85 MB): `SFace`, `PlatesYOLO`, `SignDetector` and `SignChecker`. From the repository folder:
+**1. Get the model files.** They're too big for git, so they're attached to a GitHub Release instead (about 45 MB): `SFace`, `PlatesYOLO`, `SignDetector` and `SignChecker`. From the repository folder:
 
 ```bash
 curl -fL -o /tmp/GlassGuard-models.zip \
