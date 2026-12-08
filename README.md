@@ -294,13 +294,15 @@ python -m eval.charts --split val       # figures into eval/figures/ (add --dark
 
 ## Repository layout
 
-| Folder | What it holds | Owner |
+Grouped by task, matching the team roles above. Files in `phone_app/ios/GlassGuard/` are named on their own.
+
+| Task | Where in the repository | Who |
 |---|---|---|
-| `phone_app/` | iPhone app (Swift), model build scripts, sign model training, LFW face test | Aryan |
-| `pipeline/`, `server/`, `dashboard/`, `demo/` | Laptop pipeline, fail-closed gate, FastAPI backend, web dashboard | Aryan |
-| `detectors/text_plates.py`, `plates.py`, `screens.py`, `yolo.py`, `red_team.py` | Text, plate and screen detectors; location red-team helper | Riya |
-| `detectors/faces.py` | Laptop face detector with track IDs | Vijnna |
-| `data/`, `eval/`, `training/participants/`, `detectors/participants.py` | Splits, evaluation, participant classifier, charts | Louie |
+| **Guest vs. bystander recognition** | `GuestRecognition.swift` (SFace faceprints, matching approved guests), `HideAndGuests.swift` (the guest scan); `phone_app/ios/tools/make_face_model.py` (SFace to Core ML); `phone_app/ios/tools/face_check/` (LFW test) | Riya |
+| **Text detection and blurring** | `SignFinder.swift` (our sign finder and checker), `PlateDetector.swift`, `SensitiveText.swift` (text reader rules); `phone_app/ios/tools/sign_model/` (sign model training), `phone_app/ios/tools/make_plate_model.py`; on the laptop, `detectors/text_plates.py`, `plates.py`, `screens.py`, `yolo.py`, `red_team.py` | Aryan |
+| **Facial blurring** | `PhoneBlur.swift` (Apple Vision faces, zoomed-in pieces, 0.5 s hold, mosaic blur, fail-closed gate); on the laptop, `detectors/faces.py` | Louie |
+| **Evaluation** | `data/` (the data itself stays out of git), `eval/` (splits, baseline, metrics, charts, face tracking tool), `training/participants/` and `detectors/participants.py` (XGBoost guest-vs-bystander classifier) | Louie |
+| **Full stack: app, streaming, server** | The rest of `phone_app/ios/GlassGuard/`: screens (`StreamView.swift`, `Recordings.swift`, `VideoImportSheet.swift`, `SharedViews.swift`), streaming to Twitch (`DirectStreamer.swift`, `H264Encoder.swift`, `AudioEncoder.swift`, `RTMPPublisher.swift`, `StreamKey.swift`), video import (`ImportBlur.swift`), laptop link and data collection; `pipeline/`, `server/`, `dashboard/`, `demo/` (laptop pipeline, FastAPI backend, web dashboard) | Vijnna |
 
 ## Working agreements
 
