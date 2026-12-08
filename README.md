@@ -1,19 +1,50 @@
 # GlassGuard
 
-A privacy layer for IRL streamers. GlassGuard takes live first-person video from Ray-Ban Meta glasses, blurs what should not be broadcast (bystander faces, license plates, text, screens, and details that reveal the location), and publishes the cleaned stream to Twitch or Kick.
+A privacy layer for IRL streamers. GlassGuard blurs what should not be broadcast (bystanders' faces, license plates, street signs and building names that give away the location) **before** the video reaches Twitch, so viewers never see the raw picture.
 
-UMD App Dev Club ML Bootcamp final project, Fall 2026. Demo day: Dec 1, 7 pm, PHY 4221.
+UMD App Dev Club ML Bootcamp final project, Fall 2026. Demo day: Tue Dec 8, 7 pm, PHY 4221.
+Team: Aryan Thind, Riya Agrawal, Vijnna, Yuxuan (Louie) Xie.
 
-> Status: repository skeleton only. No models or results yet.
+## The problem and who it's for
 
-## How it fits together
+IRL streamers walk around in public and broadcast live, often from a phone or smart glasses (Ray-Ban Meta).
+- **Bystanders** end up on a live broadcast without agreeing to it.
+- **Street signs, building names and landmarks** can give away where the streamer is right now.
+- **License plates, addresses and screens** end up on camera.
+
+It's live, so there's no editing step to catch any of it. **GlassGuard is for streamers who want to go live in public without exposing the people and places around them.** Its rule: blur everyone and every location clue by default, show only the guests who agreed, and if anything goes wrong, blur the whole frame.
+
+## What it does
+
+**iPhone app (the main demo, `phone_app/`):**
+- **Go live:** the phone camera streams straight to Twitch. Faces, plates, street signs and building names are blurred **on the phone** before anything is sent.
+- **Approved guests:** a guest who agrees is scanned (5 pictures, about 1.5 s) and stays unblurred; everyone else stays blurred.
+- **Import video:** a clip from Photos, for example one recorded on Meta glasses, comes out as a blurred copy.
+- **Record only:** with everyone's consent, records unblurred clips plus a session log, as training data.
+
+**Laptop (`server/`, `pipeline/`, `dashboard/`):** an earlier route. A FastAPI server receives frames from a camera, runs the Python detectors, blurs them, and streams to Twitch or Kick. A web dashboard shows the raw and blurred views side by side.
+
+## How it works
 
 ```
-glasses -> phone_app -> server (FastAPI) -> pipeline: detectors -> blur -> fail-closed gate -> publish (RTMP)
-                                                  \-> dashboard (raw + blurred preview)
+Phone camera / imported glasses clip
+  -> on-phone detection (every frame)
+       faces: Apple Vision, plus 6 zoomed-in pieces for far-away faces
+       approved guests: SFace faceprints
+       plates, street signs, building names: our fine-tuned YOLOv8 finder + checker,
+                                             the pretrained plate YOLOv8, Apple's text reader
+  -> blur + fail-closed gate (a frame slower than 150 ms, or any error -> the whole frame is blurred)
+  -> H.264 video + AAC sound -> RTMPS -> Twitch
 ```
 
-Every detector in `detectors/` exposes the same function, so `pipeline/pipeline.py` can call them all the same way:
+Three rules keep it safe:
+- **Fail closed** (phone and laptop). A detector error or a frame over budget (150 ms on the phone, 500 ms on the laptop) means the whole frame is blurred.
+- **Hold** (phone). Every box stays blurred for 0.5 s after it was last seen, so a missed frame (a head turn, motion blur) doesn't flash a face.
+- **Margins** (phone). Face boxes grow by 30% (hair, ears, chin) and text boxes by 15%.
+
+On the phone this adds about **16 ms** between camera and network. Twitch adds its own 2–3 s.
+
+On the laptop, every detector is a plug-in with the same interface, so `pipeline/pipeline.py` calls them all the same way:
 
 ```python
 def detect(frame):
@@ -21,17 +52,138 @@ def detect(frame):
     Return a list of boxes to blur: (x1, y1, x2, y2, label)."""
 ```
 
-## Folders and owners
+## Models
 
-| Folder / file | What it holds | Owner |
+| Model | Job | Trained by us? | Data | Runs on |
+|---|---|---|---|---|
+| Apple Vision face detector | Find faces | No, pretrained (Apple) | – | iPhone |
+| SFace (OpenCV model zoo) | Recognize scanned guests (128-number faceprint) | No, pretrained; converted to Core ML; threshold chosen on LFW | LFW (testing only) | iPhone |
+| **SignDetector** (YOLOv8s) | Find plates, street-name signs and building-name signs | **Yes, fine-tuned** (4 rounds) | Open Images V7, auto-labelled by OWLv2, plus synthetic signs | iPhone |
+| **SignChecker** (YOLOv8n-cls) | Close-up second look at each box; vetoes look-alikes (stop signs, posters, shirts) | **Yes, fine-tuned** | Crops from the same photos | iPhone |
+| License plate YOLOv8 | Find plates | No, pretrained (Hugging Face `ml-debi`) | – | iPhone + laptop |
+| Apple Vision text reader | Read building names the sign model misses (every 0.6 s) | No, pretrained | – | iPhone |
+| YOLOv8n (COCO) | Find phones, laptops and TVs (classes 62, 63, 67) | No, pretrained | – | Laptop |
+| PP-OCRv3 | Find text regions | No, pretrained | – | Laptop |
+| **Participant classifier** (XGBoost) | Guest or bystander, from a face track's boxes | **Yes, from scratch** | AVA-ActiveSpeaker | Offline (not live yet) |
+| OWLv2 | Auto-label sign training photos (too slow for the phone) | No, pretrained teacher | – | Mac, training only |
+| YuNet | Find faces in the real-world test clips, for hand labelling | No, pretrained | – | Mac, evaluation only |
+
+## Data and splits
+
+All data stays out of git (`data/` and `models/` are ignored). Nothing private or unconsented is in this repository.
+
+**Participant classifier (guest vs. bystander).**
+- **Data:** AVA-ActiveSpeaker (Google, CC BY 4.0), annotation files only, no video: face boxes with track IDs and per-frame speaking labels from 153 movie clips, about 38,000 face tracks.
+- **Label:** a track that speaks at least once counts as a guest. AVA has no "guest", so this is a stand-in.
+- **Split by whole video, never by frame:** neighbouring frames look almost the same, so a frame split would leak the answers. `eval/make_splits.py` stops if a video ever lands in two splits.
+
+| Split | Source | Videos | Face tracks | Guests |
+|---|---|---|---|---|
+| train | AVA train folder | 100 | 24,502 | 11,644 |
+| val | AVA train folder, 20 videos picked with seed 42 | 20 | 5,221 | 2,484 |
+| test | AVA val folder | 33 | 8,015 | 3,848 |
+| real_test | 4 Pexels street clips, faces found by YuNet + a simple tracker (`eval/track_faces.py`), every track labelled by hand | 4 | 53 | 9 |
+
+**Sign model.**
+- **Photos:** 19,519 street photos from Open Images V7 (CC BY), 8,144 of them with plates.
+- **Labels:** OWLv2 (Apache-2.0) boxed sign-like things, and Apple's text reader sorted each box into plate, street sign, building name or other.
+- **Split:** 85% train / 15% test, by photo.
+- **Synthetic data, training only:** about 3,300 street-name signs and 3,100 building names drawn into training photos, plus look-alikes that must stay clear (ONE WAY, STOP, opening hours, EXIT…). The test photos stay 100% real.
+- **Home test:** the team's 12 slide photos are never trained on.
+
+**Guest recognition.**
+- **Data:** LFW (13,233 public face photos of 5,749 people), run through the app's own face code.
+- **Setup:** 311 people play the guest (5 photos as the scan, the rest as the guest coming back), and 124,241 photos of other people play strangers.
+
+## Evaluation metrics and results
+
+### Participant classifier vs. baseline (val)
+
+- **Baseline:** the largest face in the frame is the guest. A track counts as a guest if it is the largest face in at least half of its frames.
+- **Metrics:** guests are the positive class. Besides F1 we track two privacy metrics:
+  - **leak rate:** bystanders left unblurred ÷ all bystanders. This is the failure that matters most.
+  - **over-blur rate:** guests blurred ÷ all guests. Annoying, but safe.
+- **Model:** XGBoost on 16 numbers per track: size, position, movement, duration, and comparison with the other faces in the same frame. No identity, pixels or speaking.
+  - Settings were picked by val AUC (0.785).
+  - The threshold is the one with the lowest leak rate whose F1 is still at least the baseline's.
+
+| Val (5,221 tracks) | F1 | Leak rate | Over-blur rate |
+|---|---|---|---|
+| Baseline: largest face | 0.653 | 59.0% | 19.9% |
+| **XGBoost, threshold 0.55** | **0.665** | **20.2%** | 39.1% |
+| XGBoost, threshold 0.35 | 0.719 | 48.9% | 13.6% |
+
+At 0.55, about a third as many bystanders leak as with the baseline, and more guests get blurred in exchange. At 0.35 the model beats the baseline on all three numbers. The most useful features were a face's size rank in its frame, how long the track lasts, and its size compared with the largest face.
+
+`test` and `real_test` are held back on purpose: they get scored once, after the model is frozen.
+
+### Sign model (round 4, real test photos, counted the way the phone blurs)
+
+| Blurred | Round 2 | Round 3 | **Round 4 (on the phone)** |
+|---|---|---|---|
+| Plates (of 1,789) | 71% | 84.0% | **86.6%** |
+| Street signs (of 61) | 48% | 52.5% | **63.9%** |
+| Building names (of 263) | 18% | 30.8% | **51.7%** (53.2% with the text reader) |
+
+Bars for street and building boxes: 0.25 in round 2, 0.20 in round 3 and 0.15 in round 4. Plates stay at 0.25.
+
+Round 4 is a bigger finder (YOLOv8 small) with real street and building photos shown 3–4× per epoch, plus a sharper checker. The costs:
+- more stray blurs (829 instead of 413);
+- 7–8 ms per frame on an iPhone 18 Pro.
+
+### Guest recognition (LFW, 5-picture scan)
+
+| Threshold | Guest's other photos left clear | Strangers left clear |
 |---|---|---|
-| `pipeline/`, `server/`, `dashboard/`, `phone_app/`, `demo/` | Live pipeline, fail-closed gate, FastAPI backend, web dashboard, glasses relay app, backup demo | Streaming and glasses lead |
-| `detectors/text_plates.py`, `detectors/red_team.py` | Text, license plate and screen detector; location red-team model | Text, plates and screens lead |
-| `detectors/faces.py` | Face detection with track IDs and per-face features | Faces and tracking lead |
-| `data/`, `eval/`, `detectors/participants.py` | Recording plan, labels, session-based splits, evaluation, guest vs. bystander classifier, charts | Data and evaluation lead |
-| `training/` | Notebooks and scripts that train each model (one subfolder per owner) | Each model's owner |
+| **0.50 (used)** | **99.6%** | **2 of 124,241** |
+| 0.55 | 99.0% | 0 of 124,241 |
 
-## Setup
+At 0.55, guests flickered on the phone: their own weaker frames score about 0.58. So the app uses 0.50, and a live face must also match in **two frames in a row**.
+
+On the phone:
+- the scanned guest scored 0.92–0.99;
+- a different person scored 0.03–0.38 and was blurred in all ~960 frames.
+
+### Speed and safety (iPhone 18 Pro, private Twitch tests)
+
+- The phone adds about **16 ms** from camera to network.
+- With the round-4 text filter on: about 36–37 ms per frame, 23 fps, **0 fully-blurred (fail-closed) frames**.
+- Guest recognition adds about 18 ms per frame.
+- On the laptop, `python -m pipeline.test_pipeline` runs 10 gate tests:
+  - a crashing detector, garbage boxes and a slow detector;
+  - broken and missing frames;
+  - a detector that edits the frame;
+  - the stream key never appearing in output.
+
+## Limitations
+
+- **Guest vs. bystander:**
+  - The label is a stand-in ("ever speaks") on movie scenes, not first-person street video.
+  - Test and real-world scores are still to come.
+  - It is not in the live pipeline yet: it needs face track IDs from a live face tracker. On the phone, unscanned people are always blurred.
+- **Building names** are the weakest sign class (51.7%). Far-away building lettering in glasses-shaped clips is still missed. Only 61 real street signs are in the test set, so that number moves a lot.
+- **Guest recognition** was tested on LFW still photos and on the phone with one guest and one stranger. More people, lighting and angles are still to be tested.
+- **Meta glasses:** live streaming from the glasses isn't built (it needs Meta's Wearables toolkit). Clips recorded on the glasses can be imported and blurred.
+- **Not covered on the phone:**
+  - sound (names or addresses said out loud are heard);
+  - screens;
+  - location clues other than signs and plates.
+- **Licences:** Ultralytics YOLOv8 is AGPL-3.0, which is fine for a class project. Check it before any other use.
+
+## Team contributions
+
+| Who | Role | Built |
+|---|---|---|
+| **Aryan Thind** | Streaming and glasses lead | Live pipeline and fail-closed gate, FastAPI server, dashboard. iPhone app: direct Twitch streaming (H.264/AAC encoders, RTMPS client), on-phone blur, guest recognition with SFace and the LFW test, sign model training (rounds 1–4), video import, sound. |
+| **Riya Agrawal** | Text, plates and screens lead | Pretrained text (PP-OCRv3), plate (YOLOv8) and screen (YOLOv8n) detectors. iPhone app: softer face-blur edges, far-away face blurring alongside guests, guided guest scan, video import with guest recognition, sharing blurred videos. |
+| **Vijnna** | Faces and tracking lead | iPhone app product and interface design: the GlassGuard logo and colour palette, the custom tab bar, the Privacy filters and Approved guests panels on the Stream tab, the camera-source picker, and the redesigned Recordings tab (protected vs. original versions, export and delete, VoiceOver labels). Faces and tracking design for the laptop pipeline. Presents the full stack on demo day, including how the stream reaches Twitch. |
+| **Yuxuan (Louie) Xie** | Data and evaluation lead | Repository skeleton and the `detect(frame)` interface, video-level splits, track loader, largest-face baseline, XGBoost participant classifier, leak / over-blur metrics, result charts, YuNet tracking tool and the hand-labelled real-world test set. |
+
+Each person explains their own part in `NOTES.md`.
+
+## Setup and run
+
+### Laptop (Python 3)
 
 ```bash
 python3 -m venv .venv
@@ -40,41 +192,73 @@ pip install -r requirements.txt
 cp .env.example .env   # then fill in your own values; never commit .env
 ```
 
-### Text detector weights
-
-Download the [English PP-OCRv3 model](https://huggingface.co/opencv/opencv_zoo/blob/main/models/text_detection_ppocr/text_detection_en_ppocrv3_2023may.onnx) into the repository's `models/` folder. Keep the filename `text_detection_en_ppocrv3_2023may.onnx`. OpenCV loads the model on the first frame with text detection enabled. If the weights are unavailable, the pipeline applies its full-frame fallback.
-
-To try the detector locally, run `python -m pipeline.preview --show-raw` and hold up a sign with staged text. Compare the raw and blurred preview windows.
-
-### License plate detector weights
-
-Download the pretrained YOLOv8 model from the repository root:
+Model weights (git-ignored) go in `models/`:
 
 ```bash
 mkdir -p models
+# license plates (pretrained YOLOv8)
 curl -fL 'https://huggingface.co/ml-debi/yolov8-license-plate-detection/resolve/main/best.onnx' \
   -o models/license_plate_yolov8.onnx
-```
-
-The Plates, text and screens toggle enables both text and plate detection. Without the plate model file, the text detector still runs. To test the dedicated plate detector locally, use `python -m pipeline.preview --show-raw --no-demo-box` and hold up a mock plate.
-
-### Screen detector weights
-
-Download the pretrained COCO YOLOv8n model from the repository root:
-
-```bash
-mkdir -p models
+# screens (COCO YOLOv8n)
 curl -fL 'https://huggingface.co/unity/inference-engine-yolo/resolve/c9f84792783578953ce2fb5db72cd520c390e610/yolov8n.onnx' \
   -o models/screen_yolov8n.onnx
+# text regions (PP-OCRv3)
+curl -fL 'https://huggingface.co/opencv/opencv_zoo/resolve/main/models/text_detection_ppocr/text_detection_en_ppocrv3_2023may.onnx' \
+  -o models/text_detection_en_ppocrv3_2023may.onnx
 ```
 
-The Plates, text and screens toggle also runs this detector when the weights are installed. It blurs the bounding box of a TV, laptop, or phone. This can cover parts of the device beyond the display. Test with `python -m pipeline.preview --show-raw --no-demo-box` and show a photo with no readable text on the device.
+Run it:
+
+```bash
+python -m pipeline.test_pipeline        # the 10 fail-closed gate tests
+python -m pipeline.preview --show-raw   # webcam -> raw and blurred windows
+python -m server.app                    # server + dashboard at http://localhost:8000
+python -m server.fake_phone             # (second terminal) feed it test frames
+```
+
+`python -m server.app --lan` lets a phone on the same Wi-Fi connect. See `server/README.md`. Without the plate or screen weights, those detectors are skipped. Without the text weights, every frame is fully blurred (fail closed).
+
+### iPhone app
+
+Needs a Mac with Xcode, an iPhone and a free Apple ID.
+
+```bash
+open phone_app/ios/GlassGuard.xcodeproj
+```
+
+Set your own Team under Signing & Capabilities, pick your iPhone and press Run. The models (`SFace`, `PlatesYOLO`, `SignDetector`, `SignChecker`) are git-ignored. Build them with the scripts in `phone_app/ios/tools/`; the commands are at the top of each file.
+
+Without the models the app still runs, falling back safely:
+- guests can't be recognized, so every face is blurred;
+- the text filter falls back to reading text.
+
+Full instructions, developer self-tests and troubleshooting are in `phone_app/README.md`.
+
+### Reproduce the participant classifier results
+
+AVA-ActiveSpeaker annotations go in `data/ava_activespeaker/` (download commands in the description of PR #10). Then:
+
+```bash
+python -m eval.make_splits              # video-level train / val / test / real_test
+python -m training.participants.train   # XGBoost: settings by val AUC, threshold by leak rate
+python -m eval.run_eval --split val     # baseline vs. XGBoost
+python -m eval.charts --split val       # figures into eval/figures/ (add --dark for slides)
+```
+
+## Repository layout
+
+| Folder | What it holds | Owner |
+|---|---|---|
+| `phone_app/` | iPhone app (Swift), model build scripts, sign model training, LFW face test | Aryan |
+| `pipeline/`, `server/`, `dashboard/`, `demo/` | Laptop pipeline, fail-closed gate, FastAPI backend, web dashboard | Aryan |
+| `detectors/text_plates.py`, `plates.py`, `screens.py`, `yolo.py`, `red_team.py` | Text, plate and screen detectors; location red-team helper | Riya |
+| `detectors/faces.py` | Laptop face detector with track IDs | Vijnna |
+| `data/`, `eval/`, `training/participants/`, `detectors/participants.py` | Splits, evaluation, participant classifier, charts | Louie |
 
 ## Working agreements
 
 - One branch per person. Only working code merges into `main`, and `main` must always run. Merge through pull requests.
-- Secrets (stream keys) live only in `.env`, which is git-ignored. Never paste a key into a prompt, a commit, or a log.
-- `data/`, `models/` and video files are not committed. Raw clips and labels are shared in the team's Drive folder.
-- Evaluation first: `eval/` and the session-based splits exist before any model is trained.
-- After each feature, its owner explains it to the team without the screen and writes it up in `NOTES.md`.
+- Secrets (stream keys) live only in `.env` (laptop) or the iPhone Keychain, never in git, prompts or logs.
+- `data/`, `models/` and video files are not committed.
+- Evaluation first: splits and baselines exist before a model is trained, and test sets are scored once.
 - Rules for Claude Code sessions are in `CLAUDE.md`.
