@@ -229,7 +229,7 @@ With **Save a copy** on:
 - Everything is **deleted automatically after 14 days**, on the phone when the app opens and on the laptop every hour.
 - Files are saved in 2-second pieces, so if the app is killed mid-stream, everything up to that point still plays.
 
-> **For the team:** CLAUDE.md says "Never store raw frames". The product doc allows saving only when the streamer turns local recording on. This feature follows the doc: off by default, on the streamer's own device, deleted after 14 days. Please update the CLAUDE.md line to match.
+> **For the team:** our early rule was "Never store raw frames". The product doc allows saving only when the streamer turns local recording on. This feature follows the doc: off by default, on the streamer's own device, deleted after 14 days.
 
 ## Tested (Dec 2, iPhone 18 Pro)
 

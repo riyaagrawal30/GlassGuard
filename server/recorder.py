@@ -10,7 +10,7 @@ are deleted automatically.
 
 Privacy: the product doc says nothing is saved unless the streamer turns on recording. The
 original file is raw video, so it stays on this computer, can only be downloaded from this
-computer (see server/app.py), and is deleted after 14 days. CLAUDE.md's "never store raw
+computer (see server/app.py), and is deleted after 14 days. The early "never store raw
 frames" rule needs the team's OK for this opt-in exception.
 
 Needs ffmpeg (brew install ffmpeg). Files are H.264 MP4, which YouTube and editors accept.

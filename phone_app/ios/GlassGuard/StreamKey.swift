@@ -5,7 +5,7 @@
 // never written to a normal file, never printed or logged, and only ever sent to the
 // streaming server itself. The server address (not secret) is kept in normal settings.
 //
-// Note for the team: on the laptop the key lives only in .env (see CLAUDE.md). With no
+// Note for the team: on the laptop the key lives only in .env (see Working agreements in README.md). With no
 // laptop, the phone has to hold it, and the Keychain is the safe place for that.
 
 import Foundation
