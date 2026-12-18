@@ -310,4 +310,3 @@ Grouped by task, matching the team roles above. Files in `phone_app/ios/GlassGua
 - Secrets (stream keys) live only in `.env` (laptop) or the iPhone Keychain, never in git, prompts or logs.
 - `data/`, `models/` and video files are not committed.
 - Evaluation first: splits and baselines exist before a model is trained, and test sets are scored once.
-- Rules for Claude Code sessions are in `CLAUDE.md`.
