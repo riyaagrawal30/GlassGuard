@@ -2,7 +2,7 @@
 
 A privacy layer for IRL streamers. GlassGuard blurs what should not be broadcast (bystanders' faces, license plates, street signs and building names that give away the location) **before** the video reaches Twitch, so viewers never see the raw picture.
 
-UMD App Dev Club ML Bootcamp final project, Fall 2026. Demo day: Tue Dec 8, 7 pm, PHY 4221.
+🥇 **1st place**, UMD App Dev Club ML Bootcamp final hackathon, Fall 2026 (demo day Dec 8, 2026).
 Team: Riya Agrawal, Aryan Thind, Yuxuan (Louie) Xie, Vijnna Appasani.
 
 ## The problem and who it's for
